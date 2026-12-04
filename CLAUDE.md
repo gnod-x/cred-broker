@@ -21,7 +21,7 @@
 - **受控离线主密钥轮换（T11）**：`python -m cred_broker rotate-key` 拒绝 live sidecar，只读核验旧密钥后在临时副本以新 nonce 重加密全部 legacy/scoped 记录（保留原 AAD），新密钥独立校验通过后再原子替换目标库，不删改旧主密钥。
 - **可观测性与诊断（T12 / T08）**：所有响应（含最外层安全拒绝响应）携带清洗后的 `X-Request-Id`；新增管理认证 `GET /admin/api/v1/metrics`（低基数计数与按类别累计毫秒耗时，不含秘密）及白名单结构化日志；新增 `python -m cred_broker status [--json]` 脱敏运维状态命令。
 
-**明确保留的未完成边界**：跨进程并发限制（仍限单 worker）、生产 LAN HTTPS（仍沿用 LAN/Tailscale HTTP，TLS 名称/CA/切换决策见 [ADR](docs/adr/0001-lan-https.md)）、真实 Gmail/GitHub/SSH/Instabox 外部账号联调，以及公开 Git tag / GHCR 远程发布（本轮未自动 `git commit/push`）。
+**明确保留的未完成边界**：跨进程并发限制（仍限单 worker）、生产 LAN HTTPS（本机按用户偏好维持 LAN/Tailscale HTTP 与面板集成，如需启用见 [ADR](docs/adr/0001-lan-https.md)）及真实 Gmail/GitHub/SSH/Instabox 外部账号联调。`v0.4.0`（`936e399`）已完成公开 Git tag、CI/GHCR 容器发布（`ghcr.io/gnod-x/cred-broker@sha256:a6cb21c91719c974435e754c0ff48f2f683e162d66c584305a343ff75e50c900`）与匿名摘要复验。
 
 ## 必须保留
 
