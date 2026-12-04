@@ -5,6 +5,7 @@ at a real deployment: this test creates a connection/grant and deletes them.
 Run: CB_TEST_FIXTURE=1 CB_TEST_ADMIN_TOKEN=... .venv/bin/python tests/test_browser.py
 """
 import os
+import json
 import uuid
 from pathlib import Path
 from urllib.parse import urlparse
@@ -23,6 +24,7 @@ def run():
     results = Path("test-results")
     results.mkdir(exist_ok=True)
     errors = []
+    allow_fixture_422 = False
     connection_label = "浏览器测试连接-" + uuid.uuid4().hex[:8]
     client_label = "browser-fixture-ai-" + uuid.uuid4().hex[:8]
     malicious_label = '<img src=x onerror="window.fixtureXssExecuted=true">'
@@ -32,7 +34,16 @@ def run():
         page = context.new_page()
         page.add_init_script("window.fixtureXssExecuted = false")
         page.on("pageerror", lambda error: errors.append(str(error)))
-        page.on("console", lambda message: errors.append(message.text) if message.type == "error" else None)
+        page.on(
+            "console",
+            lambda message: (
+                None
+                if allow_fixture_422 and "status of 422" in message.text
+                else errors.append(message.text)
+            )
+            if message.type == "error"
+            else None,
+        )
         response = page.goto(BASE_URL + "/")
         assert response and response.ok
         expect(page.get_by_role("heading", name="管理员登录")).to_be_visible()
@@ -42,7 +53,7 @@ def run():
         page.set_viewport_size({"width": 375, "height": 812})
         page.screenshot(path=str(results / "login-mobile.png"), full_page=True)
         page.set_viewport_size({"width": 1280, "height": 720})
-        page.get_by_label("管理令牌").fill(TOKEN)
+        page.get_by_label("管理密码或令牌").fill(TOKEN)
         page.get_by_role("button", name="登录", exact=True).click()
         expect(page.get_by_role("heading", name="连接目录", exact=True)).to_be_visible()
         expect(page.locator("#content")).to_have_attribute("aria-busy", "false")
@@ -73,6 +84,10 @@ def run():
             expect(page.get_by_role("article").filter(has=page.get_by_role("heading", name=visible, exact=True))).to_be_visible()
             expect(page.get_by_role("article").filter(has=page.get_by_role("heading", name=absent, exact=True))).to_have_count(0)
         page.get_by_role("button", name="全部", exact=True).click()
+        github_card = page.get_by_role("article").filter(has=page.get_by_role("heading", name="GitHub", exact=True))
+        expect(github_card).to_contain_text("写入文件")
+        expect(github_card).to_contain_text("关闭与合并 PR")
+        expect(github_card).to_contain_text("按仓库和工具精确授权")
         for name in ("飞书", "Instagram"):
             unavailable = page.get_by_role("article").filter(has=page.get_by_role("heading", name=name, exact=True))
             expect(unavailable.get_by_role("button", name="连接", exact=True)).to_have_count(0)
@@ -117,6 +132,69 @@ def run():
         expect(page.locator("#audit-export-feedback")).to_contain_text("最多 31 天")
         page.locator("nav a[href='#catalog']").click()
 
+        ssh_card = page.get_by_role("article").filter(has=page.get_by_role("heading", name="SSH", exact=True))
+        ssh_card.get_by_role("button", name="连接", exact=True).click()
+        ssh_dialog = page.get_by_role("dialog")
+        ssh_file = ssh_dialog.get_by_label("选择 SSH 私钥文件", exact=True)
+        ssh_key_field = ssh_dialog.get_by_label("SSH 私钥", exact=True)
+        ssh_file.set_input_files({"name": "oversized-key", "mimeType": "application/octet-stream",
+                                 "buffer": b"x" * 32769})
+        expect(ssh_dialog).to_contain_text("文件超过 32 KiB")
+        expect(ssh_key_field).to_have_value("")
+        ssh_file.set_input_files({"name": "empty-key", "mimeType": "application/octet-stream", "buffer": b""})
+        expect(ssh_dialog).to_contain_text("文件为空")
+        expect(ssh_key_field).to_have_value("")
+
+        # Resolve two reads out of order; the stale first selection must not win.
+        page.evaluate("""() => {
+          window.fixtureFileReads = [];
+          window.fixtureOriginalFileText = File.prototype.text;
+          File.prototype.text = function () {
+            return new Promise(resolve => window.fixtureFileReads.push({name: this.name, resolve}));
+          };
+        }""")
+        ssh_file.set_input_files({"name": "old-key", "mimeType": "application/octet-stream", "buffer": b"old"})
+        ssh_file.set_input_files({"name": "new-key", "mimeType": "application/octet-stream", "buffer": b"new"})
+        page.evaluate("window.fixtureFileReads[1].resolve('new-selection')")
+        expect(ssh_key_field).to_have_value("new-selection")
+        page.evaluate("window.fixtureFileReads[0].resolve('old-selection')")
+        expect(ssh_key_field).to_have_value("new-selection")
+        ssh_key_field.fill("manual-selection")
+        expect(ssh_key_field).to_have_value("manual-selection")
+        page.evaluate("() => { File.prototype.text = window.fixtureOriginalFileText; delete window.fixtureOriginalFileText; delete window.fixtureFileReads; }")
+        fake_private_key = "-----BEGIN OPENSSH PRIVATE KEY-----\nfixture-not-a-real-key\n-----END OPENSSH PRIVATE KEY-----\n"
+        ssh_file.set_input_files({
+            "name": "id_ed25519",
+            "mimeType": "application/octet-stream",
+            "buffer": fake_private_key.encode(),
+        })
+        expect(ssh_key_field).to_have_value(fake_private_key)
+        expect(ssh_dialog).to_contain_text("已读取文件：id_ed25519")
+        ssh_dialog.get_by_label("连接名称", exact=True).fill("ssh-upload-fixture")
+        ssh_dialog.get_by_label("主机", exact=True).fill("fixture.example")
+        ssh_dialog.get_by_label("用户名", exact=True).fill("fixture-user")
+        ssh_dialog.get_by_label("固定的 SSH 主机公钥", exact=True).fill("ssh-ed25519 AAAAFIXTURE fixture")
+        ssh_dialog.get_by_label("允许的服务（每行一个）", exact=True).fill("fixture.service")
+        submitted_connections = []
+
+        def capture_ssh_connection(route):
+            submitted_connections.append(route.request.post_data_json)
+            route.fulfill(status=422, content_type="application/json", body='{"detail":"fixture stop"}')
+
+        allow_fixture_422 = True
+        page.route("**/admin/api/v1/connections", capture_ssh_connection)
+        ssh_dialog.get_by_role("button", name="创建连接").click()
+        expect(ssh_dialog.locator("#dialog-error")).to_be_visible()
+        assert len(submitted_connections) == 1
+        assert submitted_connections[0]["secret"]["private_key"] == fake_private_key.strip()
+        assert "file" not in submitted_connections[0]
+        expect(ssh_key_field).to_have_value("")
+        expect(ssh_file).to_have_value("")
+        page.unroute("**/admin/api/v1/connections", capture_ssh_connection)
+        allow_fixture_422 = False
+        page.keyboard.press("Escape")
+        expect(ssh_dialog).not_to_be_visible()
+
         card = page.get_by_role("article").filter(has=page.get_by_role("heading", name="Instabox", exact=True))
         card.get_by_role("button", name="连接", exact=True).click()
         dialog = page.get_by_role("dialog")
@@ -134,6 +212,40 @@ def run():
         expect(popup).not_to_be_visible()
         expect(page.get_by_role("heading", name="我的连接", exact=True)).to_be_visible()
         connected = page.get_by_role("article").filter(has=page.get_by_role("heading", name=connection_label, exact=True))
+
+        github_response = context.request.post(BASE_URL + "/admin/api/v1/connections", data=json.dumps({
+            "provider": "github",
+            "label": "github-permission-fixture",
+            "settings": {"app_id": 12345, "installation_id": 67890,
+                         "repositories": ["fixture-owner/fixture-repo"]},
+            "secret": {"private_key": "synthetic-browser-fixture-only"},
+        }), headers={"Content-Type": "application/json"})
+        assert github_response.status == 201, "Synthetic GitHub connection fixture failed"
+        github_connection_id = github_response.json()["connection"]["id"]
+        github_tools = {item["name"] for item in github_response.json()["connection"]["tools"]}
+        expected_github_tools = {
+            "github_write_file", "github_create_issue", "github_comment_issue", "github_close_issue",
+            "github_comment_pr", "github_close_pr", "github_merge_pr",
+        }
+        assert expected_github_tools <= github_tools, "GitHub write and merge tools must be available for explicit grants"
+
+        page.locator("nav a[href='#grants']").click()
+        page.get_by_role("button", name="新建授权").click()
+        github_grant = page.get_by_role("dialog")
+        github_grant.get_by_label("连接", exact=True).select_option(label="github-permission-fixture")
+        for tool, label in (("github_write_file", "写入仓库文件"), ("github_create_issue", "创建 Issue"),
+                            ("github_comment_issue", "评论 Issue"), ("github_close_issue", "关闭 Issue"),
+                            ("github_comment_pr", "评论 Pull Request"), ("github_close_pr", "关闭 Pull Request"),
+                            ("github_merge_pr", "合并 Pull Request")):
+            option = github_grant.locator(f"input[name='tool'][value='{tool}']").locator("xpath=..")
+            expect(option).to_contain_text(label)
+        expect(github_grant).to_contain_text("只会授予下方勾选的工具")
+        github_grant.locator("input[name='tool'][value='github_merge_pr']").check()
+        expect(github_grant).to_contain_text("高影响授权")
+        page.keyboard.press("Escape")
+        expect(github_grant).not_to_be_visible()
+        page.locator("nav a[href='#connections']").click()
+
         connected.get_by_role("button", name="测试连接").click()
         expect(popup).to_contain_text("连接测试通过。")
         popup.get_by_role("button", name="关闭窗口").click()
@@ -208,6 +320,12 @@ def run():
         assert not page.evaluate("(token) => JSON.stringify({...localStorage,...sessionStorage}).includes(token)", gateway_token)
         popup.get_by_role("button", name="关闭窗口").click()
         assert gateway_token not in page.content()
+        page.evaluate("location.hash = '#connections'")
+        connected.get_by_role("button", name="删除连接").click()
+        delete_confirmation = page.get_by_role("dialog")
+        expect(delete_confirmation).to_contain_text("删除后将撤销 1 个有效授权")
+        expect(delete_confirmation).to_contain_text(client_label)
+        delete_confirmation.get_by_role("button", name="取消", exact=True).click()
         grants = context.request.get(BASE_URL + "/admin/api/v1/grants").json()
         assert gateway_token not in str(grants), "Grant GET must not return token"
         page.evaluate("location.hash = '#grants'")
@@ -362,6 +480,10 @@ def run():
         popup.get_by_role("button", name="确认", exact=True).click()
         expect(popup).not_to_be_visible()
         expect(malicious).to_have_count(0)
+
+        deleted_github = context.request.delete(
+            BASE_URL + "/admin/api/v1/connections/" + github_connection_id)
+        assert deleted_github.status == 204, "Synthetic GitHub fixture cleanup failed"
 
         page.locator("nav a[href='#audit']").click()
         expect(page.get_by_role("cell", name="重签发授权", exact=True)).to_have_count(2)

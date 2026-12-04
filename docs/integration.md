@@ -1,6 +1,16 @@
 # 集成与运维
 
-Cred Broker 适合由个人或小团队自部署，再让 AI 通过短期网关授权读取必要资源。例如为代码助手开放一个仓库的文件和 Issue，为运维助手开放指定 systemd 服务状态与日志，为邮件助手开放自己的只读 Gmail。每项任务单独签发授权，任务结束即撤销。
+## 当前部署与应用回滚（2026-12-04）
+
+本机现役目录为 `/opt/cred-broker-releases/v0.4.0`；唯一应用回滚为 `/opt/cred-broker-releases/v0.3.2`（已实测可对 `v0.4.0` schema v2 合成库通过 `backup-check` 并解密 legacy/scoped 记录，返回 `migrations=current`）。更早的 `v0.3.1` 与 `v0.3.0` 历史目录已按统一保留规则退役；原 `v0.1` 不可达源码已校验归位至 `drafts/retained-history/v0.1-runtime/`（不提交到 Git）。停写前独立备份保存在 root 私有目录 `/var/backups/cred-broker/pre-v0.4.0-20261204/`。
+
+回滚须评估具体故障后执行，并在维护窗口仅切换 systemd 版本 drop-in，保持单 worker、broker 身份、原主密钥/数据库、192 MiB 限额与 LAN/Tailscale 入口代理不变，切换后核对 `ready`、认证和受影响业务；不要用旧数据库覆盖后续授权和审计。
+
+Cred Broker 适合由个人或小团队自部署，再让 AI 通过短期网关授权访问必要资源。例如为代码助手开放单个仓库的精确读取/写作/协作工具，为运维助手开放指定 systemd 服务状态与日志，为邮件助手开放自己的只读 Gmail。每项任务单独签发授权，任务结束即撤销。
+
+## 浏览器管理登录
+
+`CB_ADMIN_TOKEN` 仍是管理 API 的随机凭证，也保留为浏览器应急登录方式（至少 32 字符）。若不希望记忆随机值，可在私有环境中增加至少 12 个字符的 `CB_ADMIN_PASSWORD`；它只接受管理页面登录，不可作为 `X-Admin-Token` 或 MCP Bearer。修改 systemd 环境文件后执行受控重启，先用新密码登录，再用原令牌验证管理 API；不要把密码写入仓库、日志或聊天记录。
 
 ## 第三方项目如何接入
 
@@ -9,7 +19,7 @@ Cred Broker 适合由个人或小团队自部署，再让 AI 通过短期网关�
 3. 支持 HTTP MCP 的客户端连接 `/mcp`，在 `Authorization` 中发送该 grant 的 Bearer。管理令牌只用于管理 API，不交给 AI。
 4. 用官方 SDK 的初始化、工具发现、调用和撤销流程验证集成，再记录实际测试过的客户端与版本。
 
-管理 API 使用 `X-Admin-Token` 或已登录的浏览器会话；不能把管理 API 暴露给只应拥有工具权限的 AI。以下是非秘密能力描述响应的结构，具体字段以已认证的 `GET /admin/api/v1/providers/instabox/schema` 返回为准：
+管理 API 使用 `X-Admin-Token` 或已登录的浏览器会话；不能把管理 API 暴露给只应拥有工具权限的 AI。`GET /admin/api/v1/providers/{provider}/schema`、MCP `tools/list`（含 `annotations.readOnlyHint`）和运行时参数校验共用 `ToolSpec` / `TOOL_SPECS` 单一真源：
 
 ```json
 {
@@ -24,13 +34,30 @@ Cred Broker 适合由个人或小团队自部署，再让 AI 通过短期网关�
 }
 ```
 
-这份简化示例只说明结构。完整响应描述必填/可选字段、`writeOnly` secret、工具参数及范围约束；不带已保存的值。`enumFrom`、`serverValidation` 和 `requires_secret` 是 broker 扩展注释，通用 JSON Schema 校验器不会替你实施动态范围、数值字符串上限或诊断密钥条件。实际权限以服务端校验和 `/mcp` 的工具发现为准。飞书、Instagram 等未支持 provider 返回 404。
+完整响应描述必填/可选字段、`writeOnly` secret、工具参数及范围约束，不带已保存的值。实际权限以服务端校验和 `/mcp` 的工具发现为准。飞书、Instagram 等未支持 provider 返回 404。
 
-`POST /admin/api/v1/grants/{id}/reissue` 创建同 client、同连接、同资源/工具的新授权，并在同一事务中撤销原授权。新 token 只返回一次；新 token 复制到客户端后，后续请求使用新令牌。撤销不能取消已经接纳的在途操作。
+### GitHub 连接与按工具最小权限
 
-## 精确入口配置与结果未知处理
+GitHub 连接的工具按仓库和操作分开授权。App 后台需为 `Contents`、`Issues`、`Pull requests` 开启 Read and write（`Metadata` 只读/必需），并仅安装到目标仓库。每次动作只申请当前仓库所需最小 installation token 权限：
 
-外部 LAN/代理入口必须逐项列入 CB_ALLOWED_ORIGINS，例如：
+- 读取内容 / Issue / PR 分别申请 `contents: read`、`issues: read`、`pull_requests: read`。
+- `github_write_file` 申请 `contents: write`（直接提交到默认分支、最大 40 KiB、禁删、禁写 `.github/`、更新须带读取 SHA）。
+- `github_create_issue` / `github_comment_issue` / `github_close_issue` 申请 `issues: write`，其中评论与关闭会在写入前核对目标不是 PR。
+- `github_comment_pr` / `github_close_pr` 申请 `pull_requests: write`，其中 `github_comment_pr` 写入前核对目标确为 PR。
+- `github_merge_pr` 申请 `contents: write`（GitHub REST API 合并端点要求对目标分支写入内容权限），仅接受 `merge`/`squash`/`rebase` 且继续受上游分支保护与规则集约束。
+
+网关不开放仓库管理、Actions/workflow 修改、Issue/PR 删除、PR 审批或任意 git push。
+
+### 连接更新、授权重签发与清理
+
+- `PATCH /admin/api/v1/connections/{id}` 接受 `label`、`settings` 和/或 `secret`，拒绝未知字段；相同值更新按无操作返回。只轮换密钥会递增 `credential_version`、立即使对应 Gmail token 缓存失效并保留现有授权；若存在有效授权，更改主机或资源范围会返回 `409 active_grants`，需先撤销授权。SSH 私钥在创建或轮换时预检格式且拒绝带口令私钥；连接测试与连接更新/删除串行化。
+- `POST /admin/api/v1/grants/{id}/reissue` 在同一事务中撤销旧 grant 并创建同范围新 grant，新 token 只返回一次。
+- `GET /admin/api/v1/connections`、`GET /admin/api/v1/grants` 与 `GET /admin/api/v1/audit` 默认保持原有列表格式，同时支持可选 `limit` 与 `cursor` 游标分页（连接分页在 SQL 层切片并仅解密当前页）。
+- `POST /admin/api/v1/grants/prune` 支持安全清理历史无效授权：默认 `dry_run=true`、`include_expired=false`，绝不删除活跃授权，默认保留过期记录以备审计追溯，实际删除与审计同事务提交。
+
+## 精确入口配置、执行预算与结果未知处理
+
+外部 LAN/代理入口必须逐项列入 `CB_ALLOWED_ORIGINS`，例如：
 
 ```dotenv
 CB_ALLOWED_ORIGINS=["http://192.168.101.240:8765"]
@@ -38,38 +65,38 @@ CB_MAX_REQUEST_BODY=65536
 CB_BODY_READ_TIMEOUT=10
 ```
 
-这只是配置示例，修改环境后用 compose up -d --force-recreate 或对应受控重建流程，restart 不加载新的 Compose 环境。默认维护用回环入口仍存在；改变 CB_HOST_PORT 时也要登记实际映射端口。Host 不能任意取值；请求带 Origin 时必须精确允许，无 Origin 的原生 MCP 客户端仍要通过 Host 和 Bearer 校验。
+修改 Compose 环境后使用 `docker compose up -d --force-recreate`，`restart` 不会重新加载环境变量。统一接收边界对 JSON/form/chunked 累计实际接收字节（默认 64 KiB / 10 秒，超限 413、到期 408），并关闭 `proxy_headers`；所有响应（含入口拒绝响应）均携带清洗后的 `X-Request-Id`。
 
-统一接收边界限制实际请求体，不仅检查 Content-Length；默认 64 KiB/整个读取 10 秒，超限 413、到期 408。入口关闭任意转发头信任。通过 socket-proxyd 的请求共享后端 peer 和登录限流额度。
+provider 调用与连接测试共享每实例两个非等待执行槽与单次动作绝对期限 `ExecutionBudget`（贯穿多步 HTTP 响应头、chunked 帧/尾与错误正文读取、以及 SSH/Instabox 子进程和退出等待）；超时时终止进程组、释放执行槽、记录 `timeout` 审计，MCP 返回 `isError=true`、`code=timeout`、`retryable=false`。脱敏后的 provider 结果与完整 MCP 响应各有 64 KiB 上限；已知凭证按长度降序脱敏。
 
-本机现有 LAN HTTP 与旧 Tailscale 入口保留，LAN 无需 Tailscale；本批没有启用生产 TLS。证书、名称、客户端信任和 Secure Cookie 切换见 [LAN HTTPS ADR](adr/0001-lan-https.md)。HTTP 的传输风险不能用短 TTL 或 Host 校验抵消。
+本机保留既有 LAN HTTP 与 Tailscale 入口，适合家庭内网通过面板集成使用；如部署者需要启用 HTTPS 反向代理，证书、域名、客户端信任和 Secure Cookie 切换门禁见 [LAN HTTPS ADR](adr/0001-lan-https.md)。
 
-管理连接测试可能返回 HTTP 200 且 ok=false、outcome=outcome_unknown、retryable=false；这是状态不可可靠记录，不是远端操作确定失败。MCP tools/call 使用 isError=true，并在 structuredContent 和文本中提供相同的 unknown/不重试提示。客户端不能只看 HTTP 200 判断工具成功，也不能自动重试 unknown。
+管理连接测试可能返回 `outcome=outcome_unknown`、`retryable=false`；MCP `tools/call` 使用 `isError=true` 并提示不得自动重试。本地修改与审计同事务，但远端动作不在 SQLite 事务内；一次性 token 响应丢失时，先刷新授权列表核对后再撤销或重签发。
 
-连接/授权/撤销/断开/重签发的本地修改与审计已同事务；远端动作不在 SQLite 事务内。一次性 token 响应丢失时，先刷新授权列表，按 client、连接与时间核对，再撤销/重签发；直接再次 POST 签发可能新增重复授权。
+## 排障、指标、健康分类与记录导出
 
-## 排障与记录导出
+- `/healthz` 只证明进程响应；认证后的 `GET /admin/api/v1/ready` 返回 `version`、`storage`、`key`、`key_pairing`、`migrations`、`schema_version`（当前 `2`）与支持的 provider 列表，不逐请求遍历解密全库，也不拨测外部服务。
+- 认证后的 `GET /admin/api/v1/metrics` 返回进程内低基数运行快照（启动时间、在途槽位、活跃管理会话、认证拒绝计数及按 provider/outcome 聚合的调用计数与累计毫秒耗时），不含秘密或高基数标签。
+- 连接测试保留兼容字段 `health.{checked_at, ok}` 并新增顶层分类 `health_status`（`untested` / `ok` / `rate_limited` / `reauth_required` / `permission_denied` / `identity_mismatch` / `timeout` / `failed`）与 `credential_version`。
+- 本地只读运维命令：`python -m cred_broker doctor` 与 `python -m cred_broker status [--json]`，均不外联、不创建主密钥、不打印秘密。
+- 审计页面默认显示最近 200 条（支持游标分页），CSV 导出（`GET /admin/api/v1/audit/export.csv`）最多查询 31 天窗口、投影六列并防公式注入。
 
-`/healthz` 只证明进程响应；认证后的 `/admin/api/v1/ready` 分别报告 storage、已加载 key、key_pairing 和当前必需表/列状态。key_pairing 来自启动扫描；空库为 unproven，存在并验证了密文才为 verified，readiness 不反复全库解密。两者均不证明上游账号可用。连接测试须由管理员明确触发，只存最近成功/失败状态与时间。
+## 备份、恢复演练与离线主密钥轮换
 
-在配置了同样 `CB_*` 的环境执行 `python -m cred_broker doctor`，或在容器内执行。doctor 不外联、不输出秘密。运行中的 SQLite 若存在辅助文件会跳过完整性与配对检查；对备份运行下面的独立预检。
-
-审计页面显示最近 200 条。CSV 最多导出现存 5000 条中的 31 天窗口，仅有 `ts/client/action/connection_id/resource/outcome`。`after` 与 `before` 是含端点的 Unix 秒，默认查询截至当前时间的最近 31 天。指定 `before` 而不指定 `after` 时，默认向前查询 31 天。导出日期筛选独立于页面的客户端搜索和结果筛选；行数受保留上限约束。CSV 会转义表格软件的公式前缀，不记录原始参数、工具结果或凭证。
-
-## 备份与恢复演练
-
-1. 在可信环境停止实例写入，备份整个数据卷及独立的部署配置到加密存储；记录代码 tag/镜像摘要。
-2. 保留原始备份。在另一个隔离目录制作可供检查的独立数据库快照；若副本仍有 WAL，使用正常只读连接和 SQLite backup API 导出新文件，让 SQLite 正确合并快照。在新导出的独立目标库上执行 `PRAGMA journal_mode=DELETE` 并关闭连接，避免继承 WAL 模式后普通读取又创建空旁路文件；此规范化仅用于导出目标，不得对生产库或原始备份执行，不手动删除 WAL/SHM。
-3. 对独立数据库及其原始主密钥执行 `python -m cred_broker backup-check --db /secure/backup/broker.db --key /secure/backup/master.key`。该命令不自动迁移、不恢复或创建文件；缺件、结构不完整、数据库损坏或密钥不匹配返回非零。
-4. 在独立测试数据卷中放回数据库及配对的严格 32 字节二进制主密钥，权限为 0600/0400，容器归属为 UID/GID 10001；使用目标版本单 worker 启动。正式入口会先只读验证所有旧密文/JSON，再允许兼容表/列初始化。缺 key、短/错 key、坏密文或部分安装拒绝启动，不自动修复或生成替代 key；保留升级前快照。
-5. 检查连接能解密、未过期授权能发现正确工具、撤销仍生效；确认无真实秘密进入日志。验证后再决定恢复生产实例。
-
-新安装只有 key/db 均不存在才创建。发布中断形成 key-only/db-only 时应保留所有材料，核对原安装并恢复配对，不要删掉文件把它伪装成全新安装。正常只读 WAL 预检可能创建空 sidecar 或更新 SHM 读者元数据，但不应修改业务数据或 checkpoint；backup-check 则只接受无 sidecar 独立快照。
-
-空数据库无法证明主密钥配对；完整性与解密预检也不能替代应用启动和账号联调。不要把数据库和主密钥一起提交仓库、上传公共测试环境或发送给 AI。
+1. 停止实例写入，备份完整数据卷与独立部署配置到加密存储，记录 Git tag / 镜像摘要。
+2. 保留原始备份；在隔离副本上使用 SQLite backup API 导出独立快照并对导出目标执行 `PRAGMA journal_mode=DELETE`，避免携带 WAL/SHM 旁路文件。
+3. 运行 `python -m cred_broker backup-check --db /secure/backup/broker.db --key /secure/backup/master.key` 核验完整性、schema 版本门禁（拒绝未来版本与残缺当前版本）及全部 legacy/scoped 密文配对。
+4. 如需轮换主密钥，先完成停服与独立备份，确认无 `-wal/-shm/-journal` 旁路文件，再执行：
+   ```bash
+   python -m cred_broker rotate-key \
+     --db /secure/offline/broker.db \
+     --old-key /secure/offline/master.key \
+     --new-key /secure/offline/master.new.key \
+     --generate-new-key --dry-run
+   ```
+   确认演练通过后去掉 `--dry-run` 执行正式轮换；命令会在临时副本以新 nonce 重加密（保持原 AAD）、用新密钥独立全量校验后再原子替换目标库，绝不删除或覆写旧主密钥。
+5. 在独立环境恢复数据库与新/旧配对主密钥（权限 `0600`/`0400`、属主服务用户），单 worker 启动后验证连接解密、工具发现与撤销边界，再切回生产。
 
 ## 贡献与后续方向
 
-优先贡献可复现的客户端接入示例、provider 契约测试、中文/英文文档和部署恢复经验。新增 provider 必须在原始凭证不外露、精确资源/工具与有限输出边界内工作，流程见 [贡献指南](../CONTRIBUTING.md)。多租户、RBAC、多 worker、写操作和自动外发 webhook 需要单独设计与验证，目前不提供这些能力。
-
-本次代码目标是 v0.3.1 第一批 T00–T03；完整动作预算、正式 schema/key 版本及其他路线任务仍未完成。合成恢复验证和公开镜像结果以 [验收记录](validation.md) 为准，不能将其描述为用户真实 provider 已通过验收。
+优先贡献可复现的客户端接入示例、provider 契约测试、文档与部署经验，流程见 [贡献指南](../CONTRIBUTING.md)。多租户、RBAC、跨进程多 worker 并发控制与自动外发 webhook 需单独设计验证，当前不提供。各版本隔离验收与公开镜像证据以 [验收记录](validation.md) 为准。

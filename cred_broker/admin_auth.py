@@ -61,3 +61,9 @@ class AdminAuth:
         if raw and len(raw) <= 256:
             with self._guard:
                 self._sessions.pop(self._hash(raw), None)
+
+    def active_count(self):
+        now = time.monotonic()
+        with self._guard:
+            self._sessions = {key: expires for key, expires in self._sessions.items() if expires > now}
+            return len(self._sessions)

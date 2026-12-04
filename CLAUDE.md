@@ -2,45 +2,43 @@
 
 ## 来源与入口
 
-开发源码和本机运行目录分开维护。`dong-server` 的 `cred-broker.service` 用 systemd drop-in 选择 `/opt/cred-broker-releases/` 下的版本目录；当前运行 v0.3.1，程序本体仅监听 `127.0.0.1:8765`。原 v0.1.0 安装 `/opt/cred-broker` 用于回滚。更新开发源码不会更新运行实例；本次部署和回滚见本机 `~/.agent-context/verification/cred-broker-local-2026-11-25.md`，旧记录保留在 `cred-broker-local-2026-11-21.md`。生产数据库、主密钥、环境文件和管理员登录均留在本机。
+开发源码和本机运行目录分开维护。`dong-server` 的 `cred-broker.service` 用 systemd drop-in（来源：[version config](deploy/cred-broker-version.conf)）选择 `/opt/cred-broker-releases/` 下的版本目录；当前运行 **v0.4.0**（`/opt/cred-broker-releases/v0.4.0`），程序本体仅监听 `127.0.0.1:8765`。唯一应用回滚为 `/opt/cred-broker-releases/v0.3.2`（已验证可兼容打开 `v0.4.0` schema v2 数据库并解密 legacy/scoped 记录）；更早的 `v0.3.1` / `v0.3.0` 目录已按保留规则退役，原 `v0.1.0` 不可达源码已校验归位至 `drafts/retained-history/v0.1-runtime/`。更新开发源码不会自动更新运行实例；本机部署和验收摘要见 `/home/dong/.agent-context/verification/cred-broker-latest/REPORT.md` 与 [验收记录](docs/validation.md)。生产数据库、主密钥、环境文件和管理员登录均留在本机。
 
-部署默认使用 `compose.yaml`；Python 入口为 `python -m cred_broker`。管理台 `/admin`、管理 API `/admin/api/v1`、标准 MCP `POST /mcp`、存活检查 `/healthz`。契约详细行为见 [README](README.md)、[架构](docs/architecture.md)、[安全边界](docs/security.md)。
+部署默认使用 `compose.yaml`；Python 入口为 `python -m cred_broker`（支持子命令 `doctor`、`status [--json]`、`backup-check`、`rotate-key`）。管理台 `/admin`、管理 API `/admin/api/v1`、标准 MCP `POST /mcp`、存活检查 `/healthz`。契约详细行为见 [README](README.md)、[架构](docs/architecture.md)、[安全边界](docs/security.md)。
 
-2026-11-25 按用户要求提供局域网入口：管理页为 `http://192.168.101.240:8765/admin`，MCP 为同源 `/mcp`，健康检查为同源 `/healthz`；家庭局域网设备无需连接 Tailscale，仍须通过原管理令牌或 MCP Bearer 鉴权。为兼容已有入口，原 Tailscale 地址 `100.127.124.36:8765` 同时保留。`cred-broker-tailnet.socket` 沿用原单元名，显式监听上述两个地址，由固定目标的 `systemd-socket-proxyd` 转发到 `127.0.0.1:8765`，不改变 broker 本体回环绑定。本机部署来源为 [socket](deploy/cred-broker-tailnet.socket) 与 [proxy service](deploy/cred-broker-tailnet.service)，代理使用独立 DynamicUser、32 MiB 内存和 16 个任务上限。不监听 `0.0.0.0`，未新增公网域名、Funnel 或 Tailscale Serve。当前拓扑、登录验收与回滚见上述本机部署说明。
+2026-11-25 按用户要求提供局域网入口：管理页为 `http://192.168.101.240:8765/admin`，MCP 为同源 `/mcp`，健康检查为同源 `/healthz`；家庭局域网设备无需连接 Tailscale，浏览器可用可选的 `CB_ADMIN_PASSWORD` 或原管理令牌登录，API 仍使用原管理令牌，AI 使用 MCP Bearer 鉴权。为兼容已有入口，原 Tailscale 地址 `100.127.124.36:8765` 同时保留。`cred-broker-tailnet.socket` 沿用原单元名，显式监听上述两个地址，由固定目标的 `systemd-socket-proxyd` 转发到 `127.0.0.1:8765`，不改变 broker 本体回环绑定。本机部署来源为 [socket](deploy/cred-broker-tailnet.socket) 与 [proxy service](deploy/cred-broker-tailnet.service)，代理使用独立 DynamicUser、32 MiB 内存和 16 个任务上限。不监听 `0.0.0.0`，未新增公网域名、Funnel 或 Tailscale Serve。
 
-## v0.3.1 第一批实现范围
+## v0.4.0 已上线能力与边界
 
-本次代码实现计划 T00–T03：隔离基线、已有库启动失败关闭、HTTP 入口/实际接收预算、本地状态与审计同事务及结果未知流程；不代表 17 张任务卡全部完成。v0.3.1 标签 `5cda69c73bbf4a2ce4f2fea5cbddb8ac05368844` 已发布，本机已切换至 `/opt/cred-broker-releases/v0.3.1`，沿用上述 LAN HTTP 拓扑；本轮未部署生产 TLS。非秘密版本 drop-in 来源为 [version config](deploy/cred-broker-version.conf)，精确允许 LAN/Tailscale 两个 HTTP origin；原环境文件、主密钥、数据与 192 MiB 限额保留。最终候选与发布证据见 [验收记录](docs/validation.md)，后续任务见 [改造计划](docs/ai-refactor-plan-2026-11-25.md)。
+本机生产已于 2026-12-04 升级至 `v0.4.0`（发行说明见 [v0.4.0 说明](docs/releases/v0.4.0.md)），合并并上线以下能力：
 
-正式入口必须经 startup.prepare_store；已有库缺 key/短 key 在打开 SQLite 前失败，错 key/坏密文/JSON/缺表列/坏权限失败关闭，不造替代 key、不修旧库。检查全部 legacy/scoped 记录，保持 32 字节二进制 key、nonce/AAD 不变。空库 key_pairing=unproven；ready 区分已加载 key、配对、storage 与必需表/列状态，不逐请求遍历解密全库。新安装私有暂存、fsync、无覆盖发布并串行化初始化；中断部分安装需恢复原配对。live WAL 使用正常只读连接，不用 immutable；容许空 sidecar/SHM 读者元数据，不做业务写/checkpoint。
+- **T00–T03 基线与核心边界**：隔离验收基线、已有库 `startup.prepare_store` 启动失败关闭、web/MCP 共享精确 Host/Origin 与最外层实际字节/总读取期限中间件、本地业务与审计同事务以及远端 `OutcomeUnknown` / `retryable=false` 语义。
+- **SSH 私钥文件上传与连接编辑**：管理台创建/编辑 SSH 连接均支持本地读取 ≤32 KiB 的 OpenSSH/PEM 文件填入 JSON 载荷（服务端不接收 multipart 或创建上传临时文件），服务端保存前预检格式与口令加密；支持连接名称/设置/密钥受控更新，活动 grant 期间阻止范围变更（409 `active_grants`），删除连接弹窗提示受影响授权。
+- **GitHub 精准扩权与单一 ToolSpec 真源（T05）**：由不可变 `ToolSpec` / `TOOL_SPECS` 统一驱动 provider schema、MCP `tools/list`（含 `annotations.readOnlyHint`）和运行时参数校验；GitHub 按当前仓库与工具逐次申请最小 installation token 权限，开放有限文件创建/更新（≤40 KiB、禁删、禁写 `.github/`、更新须带 SHA）、Issue 创建/评论/关闭与 PR 评论/关闭/合并，管理台逐项勾选并对 PR 合并展示高影响提示；不开放仓库管理、Actions/workflow 管理、Issue/PR 删除、PR 审批或任意 git push。
+- **执行预算与输出边界（T04）**：`cred_broker/execution.py` 共享绝对 deadline（`ExecutionBudget`）贯穿工具调用、连接测试、多步 HTTP 分块慢滴流读取（`read1`）及子进程退出等待；每实例 2 个非等待执行槽；超时清理进程组、释放槽位、写 `timeout` 审计并返回 `isError=true` / `code=timeout` / `retryable=false`；重叠前缀秘密按长度降序脱敏；provider 与完整 MCP 响应上限 65536 字节。
+- **Schema v2 门禁、分页与清理（T09）**：独立 `scoped_schema_meta`（当前版本 `2`）与单事务 `BEGIN IMMEDIATE` 原子迁移（新增 `health_status`、`credential_version` 与索引），启动、`Control.__init__` 与 `backup-check` 均在任何写操作（含 WAL 切换）前拒绝未来未知版本且不修改字节；连接/授权/审计 API 支持向后兼容的 `limit` / `cursor` 游标分页；新增 `POST /admin/api/v1/grants/prune`（默认 dry-run、保护活跃及默认保留过期授权）。
+- **分类健康与 Gmail 单飞缓存（T10）**：保留 `health.{checked_at, ok}` 兼容结构，新增顶层分类 `health_status` 与 `credential_version`；Gmail 新增 128 项有界按 `(cache_key, credential_version)` 单飞刷新 token 缓存，仍每次核对 `mailbox(token)`，更新密钥或断开时失效。
+- **受控离线主密钥轮换（T11）**：`python -m cred_broker rotate-key` 拒绝 live sidecar，只读核验旧密钥后在临时副本以新 nonce 重加密全部 legacy/scoped 记录（保留原 AAD），新密钥独立校验通过后再原子替换目标库，不删改旧主密钥。
+- **可观测性与诊断（T12 / T08）**：所有响应（含最外层安全拒绝响应）携带清洗后的 `X-Request-Id`；新增管理认证 `GET /admin/api/v1/metrics`（低基数计数与按类别累计毫秒耗时，不含秘密）及白名单结构化日志；新增 `python -m cred_broker status [--json]` 脱敏运维状态命令。
 
-web/MCP 共用精确 Host/Origin 策略和最外层实际字节/总读取期限。外部 LAN、代理与非默认映射端口须登记 CB_ALLOWED_ORIGINS；可选 CB_PUBLIC_ORIGIN 强制 HTTPS Secure Cookie。默认读取 65536 字节/10秒，可配置范围 1024–65536、>0且<=60秒。超限413、超时408。正式 Python 入口关闭 proxy_headers；TCP代理丢失客户端地址，不宣称逐设备限流。TLS名称、CA信任与生产切换仍需决策，见 [ADR](docs/adr/0001-lan-https.md)。
-
-本地连接/授权/撤销/断开/重签发和审计同事务。远端动作与SQLite不原子：结果无法记录时 outcome_unknown、retryable=false，MCP isError；不得自动重试或承诺exactly-once。一次性token丢失先刷新核对清单，再撤销/重签发。
+**明确保留的未完成边界**：跨进程并发限制（仍限单 worker）、生产 LAN HTTPS（仍沿用 LAN/Tailscale HTTP，TLS 名称/CA/切换决策见 [ADR](docs/adr/0001-lan-https.md)）、真实 Gmail/GitHub/SSH/Instabox 外部账号联调，以及公开 Git tag / GHCR 远程发布（本轮未自动 `git commit/push`）。
 
 ## 必须保留
 
 - 只集成外部工具服务，不做模型账号授权。Gmail、SSH、GitHub、Instabox 可建立连接；飞书和 Instagram 仅显示未支持图标，不能伪装为可调用。
 - 不存在向 AI 返回原始凭证的接口。连接 settings 与 secret 用 AES-256-GCM 加密，AAD 绑定 connection ID；主密钥是严格 32 字节的二进制文件，不能 strip。主密钥文件 0400、数据库 0600。
-- 一个新授权绑定单个连接、精确资源与工具、最长一天 TTL。令牌只返回一次，库存 SHA-256；管理清单、工具清单和审计不含令牌或 secret。新的 scoped 表与 legacy 表隔离，不交叉认证。
-- 撤销或断开后拒绝所有新接纳调用。已经接纳的在途动作可能完成；不要声称能撤回远端动作。只运行一个 worker；锁不跨进程。
-- 管理页 cookie HttpOnly + SameSite=Strict，HTTPS 时 Secure。管理写请求检查浏览器来源；MCP Bearer 与管理认证分开。页面禁止外部脚本、CDN 和不可信 HTML 注入。Google callback 使用浏览器绑定的一次性 state、PKCE、TTL、固定配置回调地址与独立 Lax cookie。
-- 管理 cookie 只能使用随机短期会话；只在单进程内存存哈希，注销后拒绝重放、重启失效，不能再直接保存长期管理令牌。保留管理 API 的独立 `X-Admin-Token`，登录尝试限制和会话库存必须有界。
-- Gmail 只请求 `gmail.readonly`，每次操作核对 profile 邮箱，不开放发信或附件下载。GitHub App 每次签仓库和动作权限受限的 installation token，只读。
-- SSH 固定主机公钥与专用非 root 身份，只开放预定义 systemctl/journalctl 查询，service unit 白名单，不接任意 argv 或 shell。禁用 agent、用户配置、跳板和端口转发。
-- Instabox 每次使用隔离 HOME、固定官方服务器、明确配置的 API key。查询与诊断分开用 key；diagnostic key 缺失时不发现诊断工具；仅允许登记机器及 uptime/disk/memory 三种固定诊断，不开放生命周期或公网端口操作。
-- provider 网络与子进程有限时、输出上限，HTTP 不跟随重定向、不继承环境代理，子进程不继承现有账号凭证。上游异常不给客户端回显，已知凭证不得出现在输出。
-- 管理事件与工具调用结果进入 scoped audit，最多保留最近 5000 条、界面最多取 200 条；不记录原始工具参数、邮件/文件/日志正文或凭证。
-- Provider schema 不返回已保存值；动态范围和条件工具以服务端为准。CSV 导出仅限有限审计字段、有界日期窗口并处理公式注入。本地 doctor/backup-check 不得创建主密钥或修改输入备份，预检不等同于完整恢复验收。
-- legacy 默认关闭，开启需 `CB_ENABLE_LEGACY=true`。旧接口允许更宽的 SSH/HTTP，不能把其保证等同于新 scoped 接口；改动不得静默复用旧授权。
-- 容器以 UID/GID 10001 运行，根文件系统只读、独立数据卷、回环端口映射、无 capabilities。systemd 保持 ProtectSystem/ProtectHome/NoNewPrivileges 等限制。主机 root、Docker 管理员与有全权 sudo 的 AI 无法被同机软件可靠隔离。
+- 一个新授权绑定单个连接、精确资源与工具、最长一天 TTL。令牌只返回一次，库存 SHA-256；管理清单、工具清单、指标和审计不含令牌或 secret。新的 scoped 表与 legacy 表隔离，不交叉认证。
+- 正式入口必须经 `startup.prepare_store`；已有库缺 key/短 key 在打开 SQLite 前失败，错 key/坏密文/JSON/缺表列/未来 schema 版本/坏权限失败关闭，不造替代 key、不修旧库、不改写字节。空库 `key_pairing=unproven`；`ready` 区分已加载 key、配对、storage、schema_version 与迁移状态，不逐请求遍历解密全库。live WAL 使用正常只读连接，不用 immutable；独立 `backup-check` 与 `rotate-key` 要求无 sidecar。
+- web/MCP 共用精确 Host/Origin 策略和最外层实际字节/总读取期限（默认 65536 字节 / 10 秒）。正式 Python 入口关闭 `proxy_headers`；TCP 代理丢失客户端地址，不宣称逐设备限流。
+- 本地连接/授权/撤销/断开/重签发/清理和审计同事务。远端动作与 SQLite 不原子：结果无法记录时 `outcome_unknown`、`retryable=false`，MCP `isError`；不得自动重试或承诺 exactly-once。撤销或断开后拒绝所有新接纳调用，只运行一个 worker。
+- 管理页 cookie HttpOnly + SameSite=Strict，HTTPS 时 Secure；仅存随机会话哈希，注销后拒绝重放、重启失效。可选 `CB_ADMIN_PASSWORD` 仅用于浏览器登录；管理 API 保留 `X-Admin-Token`；MCP Bearer 与管理认证分开。Google callback 使用浏览器绑定一次性 state、PKCE、TTL、固定配置回调地址与独立 Lax cookie。
+- Gmail 只请求 `gmail.readonly`，每次操作核对 profile 邮箱，不开放发信或附件下载。GitHub App 每次按当前仓库与工具申请受限 installation token，禁止删除文件、写 `.github/`、仓库管理、Actions、PR 审批或任意 git push。SSH 固定主机公钥与专用非 root 身份，只开放预定义 systemctl/journalctl 查询与 service unit 白名单。Instabox 隔离 HOME、固定官方服务器、读写 key 分离，未配 diagnostic_key 不暴露诊断工具。
+- provider 网络与子进程受 `ExecutionBudget`、每实例双槽与 65536 字节响应上限约束；HTTP 不跟随重定向、不继承环境代理，子进程不继承宿主账号凭证，超时/超限清理进程组并按长度降序脱敏已知凭证。
+- 审计最多保留 5000 条，页面默认读取最近 200 条（支持游标分页）；CSV 导出仅限有限六列、31 天窗口并防公式注入。`doctor` / `status` / `backup-check` 保持只读不创建主密钥、不打印秘密。
+- legacy 默认关闭，开启需 `CB_ENABLE_LEGACY=true`；不得静默复用旧授权。容器以 UID/GID 10001、只读根、无 capabilities、回环端口运行；systemd 保持 ProtectSystem/ProtectHome/NoNewPrivileges 与 192 MiB 限额。主机 root、Docker 管理员与有全权 sudo 的 AI 无法被同机软件可靠隔离。
 
 ## 验证与文档
 
-逻辑改动运行 `tests/test_core.py`、`test_control.py`、`test_providers.py`、`test_google.py`、`test_app.py`；认证与运维检查另跑 `test_admin_auth.py`、`test_doctor.py`、`test_backup_check.py`；SSH 变更加真实回环传输 `test_ssh_transport.py`，MCP 变更加官方 `test_mcp_sdk.py`，网页变更加 fixture 专用 `test_browser.py`。依赖在 requirements[-dev].txt。新增存储/入口/发布回归另跑 test_startup.py、test_http_security.py、test_release_regressions.py。14 个 Python 回归脚本以隔离模式 .venv/bin/python -IB 执行；browser/container 按各自 fixture 命令运行，完整命令见 README。
-
-测试只用临时数据库、假凭证和独立回环服务器；不连接用户真实 Gmail/仓库/SSH/Instabox 资源。真实账号验收需用户自行建立连接，报告必须区分 mock、协议联调和真实上游验证。
-
-发布前在隔离云测试环境完成完整测试、Compose 容器启动与重启后状态恢复、secret 不落明文及回滚材料核验；文档须按最终实现重写。不要发布未通过的版本或把本机生产服务当测试对象。构建产物、临时归档和废弃测试数据需清理，保留仍需运行的测试环境与验收材料。
-
-发布采用同一候选镜像 image ID 的隔离Compose验收，再推送并拉取digest复验；镜像不内嵌自身最终OCI digest。清理只限本次唯一随机project及其已核验资源，禁止全局prune。生产TLS、面板入口或真实provider验证未执行时不得写成已完成。
+- Python 回归套件共 15 个脚本：`test_core.py`、`test_control.py`、`test_providers.py`、`test_google.py`、`test_app.py`、`test_admin_auth.py`、`test_doctor.py`、`test_backup_check.py`、`test_ssh_transport.py`、`test_mcp_sdk.py`、`test_startup.py`、`test_http_security.py`、`test_release_regressions.py`、`test_release_notes.py`、`test_enterprise.py`。隔离 dev 环境以 `.venv/bin/python -IB` 执行（生产 venv 不含 `httpx`/`mcp`）；浏览器与容器分别以隔离 fixture 运行 `tests/test_browser.py` 与 `tests/test_container.py`。
+- 测试只用临时数据库、假凭证和独立回环服务器；不连接用户真实 Gmail/仓库/SSH/Instabox 资源，报告必须区分 mock、回环/浏览器/容器验收、本机生产切换与真实上游验证。
+- 发布或切换前在隔离环境完成回归、浏览器与 Compose 验收及停写 `backup-check`；清理临时项目、卷和镜像时仅限本次隔离资源，禁止全局 prune。未执行的生产 TLS 或真实上游账号验收不得写成已完成。

@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 from starlette.responses import JSONResponse
 
+from .observability import sanitize_request_id
 from .origin import canonical_origin
 
 MAX_REQUEST_BODY = 65536
@@ -152,8 +153,10 @@ class HttpSecurityMiddleware:
         self.max_body_bytes = max_body_bytes
         self.read_timeout = read_timeout
 
-    async def reject(self, scope, receive, send, status, detail):
+    async def reject(self, scope, receive, send, status, detail, *, request_id: str | None = None):
         headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+        if request_id:
+            headers["X-Request-Id"] = request_id
         if scope.get("http_version", "1.1") in {"1.0", "1.1"}:
             # Never reuse a connection whose rejected upload has not been drained.
             headers["Connection"] = "close"
@@ -163,27 +166,34 @@ class HttpSecurityMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+        headers = scope.get("headers", ())
+        raw_req_id = next((value for key, value in headers if key.lower() == b"x-request-id"), None)
+        try:
+            decoded_req_id = raw_req_id.decode("latin-1") if raw_req_id is not None else None
+        except UnicodeError:
+            decoded_req_id = None
+        request_id = sanitize_request_id(decoded_req_id)
+        scope.setdefault("state", {})["request_id"] = request_id
         denied = self.policy.validate(scope)
         if denied is not None:
-            await self.reject(scope, receive, send, *denied)
+            await self.reject(scope, receive, send, *denied, request_id=request_id)
             return
-        headers = scope.get("headers", ())
         lengths = [value for key, value in headers if key.lower() == b"content-length"]
         transfer = any(key.lower() == b"transfer-encoding" for key, _ in headers)
         if len(lengths) > 1 or (lengths and transfer):
-            await self.reject(scope, receive, send, 400, "Invalid request length")
+            await self.reject(scope, receive, send, 400, "Invalid request length", request_id=request_id)
             return
         if lengths:
             value = lengths[0]
             if (not value or not value.isdigit() or len(value) > 20
                     or int(value) > self.max_body_bytes):
-                await self.reject(scope, receive, send, 413, "Request too large")
+                await self.reject(scope, receive, send, 413, "Request too large", request_id=request_id)
                 return
         try:
             body = await read_http_body(receive, max_body_bytes=self.max_body_bytes,
                                         read_timeout=self.read_timeout)
         except HttpBodyError as exc:
-            await self.reject(scope, receive, send, exc.status_code, exc.detail)
+            await self.reject(scope, receive, send, exc.status_code, exc.detail, request_id=request_id)
             return
         replayed = False
 

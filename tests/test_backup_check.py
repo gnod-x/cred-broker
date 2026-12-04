@@ -146,6 +146,20 @@ class BackupCheckTest(unittest.TestCase):
                                     key.aead().encrypt(nonce, payload, b"fixture"), 0))
                 self.assertEqual(self.check()[0], 1)
 
+    def test_future_scoped_schema_version_is_rejected_without_writes(self):
+        key = MasterKey(self.key)
+        Store(key, self.db)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.executescript(SCOPED_SCHEMA)
+            db.execute("CREATE TABLE scoped_schema_meta (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL, updated_at INTEGER NOT NULL)")
+            db.execute("INSERT INTO scoped_schema_meta (id, version, updated_at) VALUES (1, 99, 100)")
+        before = {item.name: (item.read_bytes(), item.stat().st_mtime_ns) for item in self.root.iterdir()}
+        code, message = self.check()
+        self.assertEqual(code, 1)
+        self.assertIn("版本高于当前程序支持版本", message)
+        self.assertEqual(before, {item.name: (item.read_bytes(), item.stat().st_mtime_ns)
+                                  for item in self.root.iterdir()})
+
 
 if __name__ == "__main__":
     unittest.main()

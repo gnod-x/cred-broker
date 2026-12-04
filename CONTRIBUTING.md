@@ -1,6 +1,22 @@
 # Contributing
 
-Start with [CLAUDE.md](CLAUDE.md), the [architecture](docs/architecture.md), [security boundaries](docs/security.md) and [Chinese guide](README.md). Keep changes small and document the final behavior and verification limits. The UI currently uses Simplified Chinese.
+Start with [CLAUDE.md](CLAUDE.md), the [architecture](docs/architecture.md), [security boundaries](docs/security.md), the [security policy](SECURITY.md) and [Chinese guide](README.md). Keep changes small and document the final behavior and verification limits. The UI currently uses Simplified Chinese.
+
+## Support matrix
+
+The project supports Linux deployments using Python 3.11 or newer. CI runs
+the current supported Python version; changes that claim support for the
+minimum version must also pass the minimum-version test job before release.
+The official container is published for Linux `amd64`. Other architectures
+may be built from source, but they are best effort until a release workflow
+builds and validates them. Docker Engine with Compose v2 is supported for the
+container path; systemd installation is supported on Linux distributions with
+the documented dependencies.
+
+Provider integrations are tested with local fixtures and synthetic credentials.
+Those tests do not certify every upstream account, quota, OAuth policy, or
+third-party MCP client. The supported provider and client claims for a release
+must match the corresponding validation record.
 
 ## Development and verification
 
@@ -48,5 +64,21 @@ Explain the user problem, resulting behavior, security implications and exact ch
 ## Releases
 
 Push a `vMAJOR.MINOR.PATCH` tag only after isolated acceptance. The Container release workflow reruns that tag's tests before publishing the Linux amd64 image. Pull the public image anonymously by digest and verify it in a separate Compose project before documenting availability.
+
+Before tagging, verify all of the following:
+
+- the tag, source version, Compose image version and release notes agree;
+- the full test matrix and isolated container acceptance pass on the exact
+  candidate to be published;
+- dependency and image vulnerability checks have no unreviewed blocking result;
+- the published image is pulled by immutable digest and its digest, commit and
+  platform are recorded in the release notes;
+- rollback, backup compatibility and any unsupported provider or architecture
+  are documented.
+
+The release workflow currently verifies the candidate image ID before and
+after registry publication. Future changes to the workflow must preserve this
+same-candidate property and should publish an SBOM plus signed provenance or
+attestation that consumers can verify independently.
 
 Commit `docs/releases/vMAJOR.MINOR.PATCH.md` to `main` after image acceptance. The Publish release notes workflow verifies the source version and the successful image workflow triggered by the matching tag before it creates the GitHub Release. It reuses a release with identical notes and stops if the existing notes differ.

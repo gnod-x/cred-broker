@@ -1,16 +1,16 @@
 # Cred Broker
 
-[完整中文指南](README.md) · [Security model](docs/security.md) · [Contributing](CONTRIBUTING.md)
+[完整中文指南](README.md) · [Security model](docs/security.md) · [Security policy](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 A self-hosted authorization gateway for AI tools. Keep upstream credentials in the broker and give AI a revocable, short-lived Bearer token scoped to one connection, explicit resources and tools. Credentials are encrypted at rest; no API returns them to AI.
 
-The console uses Simplified Chinese. This is a single-instance project for individuals and small teams, licensed under MIT. v0.3.1 is published and deployed locally as the first implementation batch of the November 25 plan (T00–T03), not completion of all 17 task cards. It adds fail-closed storage startup, exact HTTP ingress and bounded body reads, transactional local audit/state changes, and explicit unknown outcomes. See the [validation record](docs/validation.md) for publication and local deployment evidence. See the [v0.3.1 release notes](docs/releases/v0.3.1.md). The [v0.3.0 release notes](docs/releases/v0.3.0.md) remain historical release evidence.
+The console uses Simplified Chinese. This is a single-instance project for individuals and small teams, licensed under MIT. v0.4.0 builds on the fail-closed storage startup, exact HTTP ingress/body budgets, transactional local audit/state changes, and explicit unknown outcomes with shared `ExecutionBudget` deadlines, a single `ToolSpec` source of truth (including explicit per-tool GitHub read/write/PR-merge scopes and MCP `readOnlyHint`), schema version gating (`v2`) with cursor pagination and grant pruning, classified connection health and bounded Gmail token caching, controlled offline master-key rotation (`rotate-key`), low-cardinality `/admin/api/v1/metrics`, `X-Request-Id`, and `status [--json]` diagnostics. See the [validation record](docs/validation.md) for current verification evidence; historical notes remain in [v0.3.1](docs/releases/v0.3.1.md) and [v0.3.0](docs/releases/v0.3.0.md).
 
 | Provider | Supported operations |
 | --- | --- |
 | Gmail | Search/read mail using your Google OAuth client; gmail.readonly only |
 | SSH | Read selected systemd status/logs using a dedicated non-root identity and pinned host key |
-| GitHub | Read selected repository files, issues and PRs using a GitHub App |
+| GitHub | Explicitly scoped per-repository/per-tool reads, limited file writes, issue/PR collaboration, and PR merge via a GitHub App |
 | Instabox | Read selected machines; a separate optional key enables fixed uptime/disk/memory diagnostics |
 
 Feishu and Instagram are catalog placeholders. Model accounts and model API authorization are outside this project.
@@ -60,7 +60,9 @@ New storage is privately staged, fsynced and published without overwrite under a
 
 ```bash
 python -m cred_broker doctor
+python -m cred_broker status --json
 python -m cred_broker backup-check --db /secure/offline-backup/broker.db --key /secure/offline-backup/master.key
+python -m cred_broker rotate-key --db /secure/offline/broker.db --old-key /secure/offline/master.key --new-key /secure/offline/master.new.key --generate-new-key --dry-run
 ```
 
 doctor inspects local configuration, ownership, permissions and standalone pairing without showing secrets or creating keys; it explicitly skips live-sidecar integrity/pairing checks. backup-check requires an independent snapshot with no WAL/SHM/journal sidecars and authenticates all encrypted records. It does not restore data or prove real provider access.

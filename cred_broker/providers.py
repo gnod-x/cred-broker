@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import copy
+from dataclasses import dataclass
 import json
 import os
 import re
@@ -13,11 +14,20 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from . import ssh_exec
+from .execution import (
+    ExecutionBudget,
+    ExecutionTimeout,
+    is_timeout_error,
+    open_bounded,
+    read_response_bounded,
+)
 
 HEAD = "https://api.github.com"
 UNIT = r"[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}\.service"
@@ -29,15 +39,58 @@ SSH_USER = r"[a-z_][a-z0-9_-]{0,31}"
 HOST_KEY = r"(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)) [A-Za-z0-9+/]+={0,2}"
 INSTABOX_KEY = r"ibk_[A-Za-z0-9_.-]+"
 LIMIT = 65536
+# Keep the final provider payload bounded before it reaches MCP or the audit
+# path. Individual upstream/process readers have their own limits, but a list
+# of many bounded items can still grow beyond the response budget.
+RESULT_LIMIT = LIMIT
 
 NAMES = {
     "gmail": ("Gmail", "搜索和读取已授权邮箱的邮件"),
     "ssh": ("SSH", "查看指定服务的状态与日志"),
-    "github": ("GitHub", "只读访问选定仓库的文件、Issue 和 PR"),
+    "github": ("GitHub", "按仓库和工具分别授权读取、内容修改、Issue/PR 协作与合并"),
     "instabox": ("Instabox", "查看机器状态，按需开放固定诊断"),
     "feishu": ("飞书", "暂不支持"),
     "instagram": ("Instagram", "暂不支持"),
 }
+
+
+class InvalidSSHPrivateKey(ValueError):
+    """A safe public validation category for an unusable SSH private key."""
+
+    def __init__(self, code):
+        super().__init__("Invalid SSH private key")
+        self.code = code if code in {"invalid_private_key", "encrypted_private_key"} else "invalid_private_key"
+
+
+class ProviderError(RuntimeError):
+    """Sanitized provider failure carrying a fixed public category."""
+
+    CATEGORIES = frozenset({
+        "rate_limited", "reauth_required", "permission_denied", "identity_mismatch", "failed",
+    })
+
+    def __init__(self, message: str, category: str = "failed"):
+        super().__init__(message)
+        self.category = category if category in self.CATEGORIES else "failed"
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    """Single source of truth for admin schema, MCP discovery, and runtime validation."""
+
+    provider: str
+    action: str
+    description: str
+    properties: dict
+    required: tuple[str, ...]
+    read_only: bool = True
+    requires_secret: tuple[str, ...] = ()
+
+    @property
+    def name(self) -> str:
+        return f"{self.provider}_{self.action}"
+
+
 FIELDS = {
     "gmail": (("email",), (), ("client_id", "client_secret", "refresh_token"), ()),
     "ssh": (("host", "port", "user", "host_key", "services"), (), ("private_key",), ()),
@@ -46,16 +99,112 @@ FIELDS = {
 }
 STRING = {"type": "string"}
 COUNT = {"type": "integer", "minimum": 1, "maximum": 100}
+POSITIVE_INT32 = {"type": "integer", "minimum": 1, "maximum": 2147483647}
+GMAIL_MESSAGE_ID = r"[A-Za-z0-9_-]{1,128}"
+SHA1_HEX = r"[0-9a-fA-F]{40}"
+
+TOOL_SPECS: dict[str, dict[str, ToolSpec]] = {
+    "gmail": {
+        "search": ToolSpec(
+            "gmail", "search", "Search email",
+            {"query": {"type": "string", "minLength": 1, "maxLength": 256},
+             "limit": {"type": "integer", "minimum": 1, "maximum": 25}},
+            ("query",), read_only=True,
+        ),
+        "read": ToolSpec(
+            "gmail", "read", "Read email",
+            {"message_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": GMAIL_MESSAGE_ID}},
+            ("message_id",), read_only=True,
+        ),
+    },
+    "ssh": {
+        "status": ToolSpec(
+            "ssh", "status", "Read systemd service status",
+            {"unit": {"type": "string", "minLength": 1, "maxLength": 2048, "pattern": UNIT}},
+            ("unit",), read_only=True,
+        ),
+        "logs": ToolSpec(
+            "ssh", "logs", "Read recent service logs",
+            {"unit": {"type": "string", "minLength": 1, "maxLength": 2048, "pattern": UNIT}, "lines": COUNT},
+            ("unit",), read_only=True,
+        ),
+    },
+    "github": {
+        "contents": ToolSpec(
+            "github", "contents", "Read repository contents",
+            {"path": {"type": "string", "minLength": 1, "maxLength": 2048,
+                      "serverValidation": "Nonempty slash-separated segments; no dot segments or backslashes."}},
+            (), read_only=True,
+        ),
+        "issues": ToolSpec("github", "issues", "List repository issues", {"limit": COUNT}, (), read_only=True),
+        "pulls": ToolSpec("github", "pulls", "List repository pull requests", {"limit": COUNT}, (), read_only=True),
+        "write_file": ToolSpec(
+            "github", "write_file",
+            "Create or update a file directly on the default branch (never delete)",
+            {
+                "path": {"type": "string", "minLength": 1, "maxLength": 1024,
+                         "serverValidation": "Nonempty slash-separated segments; no dot segments or backslashes."},
+                "content": {"type": "string", "minLength": 1, "maxLength": 40960,
+                            "serverValidation": "At most 40 KiB UTF-8; .github paths are not writable."},
+                "message": {"type": "string", "minLength": 1, "maxLength": 256,
+                            "description": "Commit message; the change is committed directly to the repository's default branch."},
+                "sha": {"type": "string", "minLength": 40, "maxLength": 40, "pattern": SHA1_HEX,
+                        "description": "Required when updating an existing file; use SHA returned by github_contents. Omit only to create a new file."},
+            },
+            ("path", "content", "message"), read_only=False,
+        ),
+        "create_issue": ToolSpec(
+            "github", "create_issue", "Create an issue in the authorized repository",
+            {"title": {"type": "string", "minLength": 1, "maxLength": 256},
+             "body": {"type": "string", "minLength": 1, "maxLength": 16000}},
+            ("title",), read_only=False,
+        ),
+        "comment_issue": ToolSpec(
+            "github", "comment_issue", "Comment on an issue in the authorized repository",
+            {"issue_number": dict(POSITIVE_INT32),
+             "body": {"type": "string", "minLength": 1, "maxLength": 16000}},
+            ("issue_number", "body"), read_only=False,
+        ),
+        "close_issue": ToolSpec(
+            "github", "close_issue", "Close an issue in the authorized repository",
+            {"issue_number": dict(POSITIVE_INT32)},
+            ("issue_number",), read_only=False,
+        ),
+        "comment_pr": ToolSpec(
+            "github", "comment_pr", "Comment on a pull request in the authorized repository",
+            {"pull_number": dict(POSITIVE_INT32),
+             "body": {"type": "string", "minLength": 1, "maxLength": 16000}},
+            ("pull_number", "body"), read_only=False,
+        ),
+        "close_pr": ToolSpec(
+            "github", "close_pr", "Close a pull request without merging",
+            {"pull_number": dict(POSITIVE_INT32)},
+            ("pull_number",), read_only=False,
+        ),
+        "merge_pr": ToolSpec(
+            "github", "merge_pr", "Merge an authorized pull request",
+            {"pull_number": dict(POSITIVE_INT32),
+             "merge_method": {"type": "string", "enum": ["merge", "squash", "rebase"]}},
+            ("pull_number",), read_only=False,
+        ),
+    },
+    "instabox": {
+        "describe": ToolSpec("instabox", "describe", "Read sandbox state", {}, (), read_only=True),
+        "diagnostics": ToolSpec(
+            "instabox", "diagnostics", "Run a fixed read-only sandbox diagnostic",
+            {"action": {"type": "string", "enum": ["uptime", "disk", "memory"]}},
+            ("action",), read_only=True, requires_secret=("diagnostic_key",),
+        ),
+    },
+}
+
+# Backwards-compatible tuple view derived directly from TOOL_SPECS.
 TOOLS = {
-    "gmail": {"search": ("Search email", {"query": {"type": "string", "maxLength": 256}, "limit": {"type": "integer", "minimum": 1, "maximum": 25}}, ["query"]),
-              "read": ("Read email", {"message_id": STRING}, ["message_id"])},
-    "ssh": {"status": ("Read systemd service status", {"unit": STRING}, ["unit"]),
-            "logs": ("Read recent service logs", {"unit": STRING, "lines": COUNT}, ["unit"])},
-    "github": {"contents": ("Read repository contents", {"path": STRING}, []),
-               "issues": ("List repository issues", {"limit": COUNT}, []),
-               "pulls": ("List repository pull requests", {"limit": COUNT}, [])},
-    "instabox": {"describe": ("Read sandbox state", {}, []),
-                 "diagnostics": ("Run a fixed read-only sandbox diagnostic", {"action": {"type": "string", "enum": ["uptime", "disk", "memory"]}}, ["action"])},
+    provider: {
+        action: (spec.description, spec.properties, list(spec.required))
+        for action, spec in actions.items()
+    }
+    for provider, actions in TOOL_SPECS.items()
 }
 
 
@@ -104,6 +253,30 @@ def _setting_properties(provider):
     raise ValueError("Unsupported provider")
 
 
+def _build_tool_properties(spec: ToolSpec, *, for_admin_schema: bool, settings=None) -> dict:
+    """Build identical parameter schemas for both admin schema and MCP discovery."""
+    properties = {}
+    for key, raw_field in spec.properties.items():
+        field = copy.deepcopy(raw_field)
+        if field.get("type") == "string":
+            base = _text_schema(field.get("pattern"), field.get("maxLength", 2048))
+            field = {**base, **{k: v for k, v in field.items() if k != "pattern"}}
+            if raw_field.get("pattern"):
+                field["pattern"] = base["pattern"]
+        if spec.provider == "ssh" and key == "unit":
+            if for_admin_schema:
+                field["enumFrom"] = "settings.services"
+            elif settings is not None:
+                field["enum"] = list(settings["services"])
+        properties[key] = field
+    if for_admin_schema:
+        properties["resource"] = {
+            "type": "string", "enumFrom": "connection.resources",
+            "description": "Must be one of this grant's authorized connection resources; enforced by server.",
+        }
+    return properties
+
+
 def connection_schema(provider):
     """Describe accepted input; enumFrom/serverValidation require server enforcement."""
     if provider not in FIELDS:
@@ -126,26 +299,22 @@ def connection_schema(provider):
                      "additionalProperties": False}
 
     tools = []
-    for name, (description, raw_properties, required) in TOOLS[provider].items():
-        properties = copy.deepcopy(raw_properties)
-        for key, field in properties.items():
-            if field.get("type") == "string":
-                properties[key] = {**_text_schema(limit=field.get("maxLength", 2048)), **field}
-        if provider == "gmail" and name == "read":
-            properties["message_id"] = _text_schema(r"[A-Za-z0-9_-]{1,128}", 128)
-        if provider == "github" and name == "contents":
-            properties["path"]["serverValidation"] = "Nonempty slash-separated segments; no dot segments or backslashes."
-        if provider == "ssh":
-            properties["unit"] = {**_text_schema(UNIT, 2048), "enumFrom": "settings.services"}
-        properties["resource"] = {"type": "string", "enumFrom": "connection.resources",
-                                  "description": "Must be one of this grant's authorized connection resources; enforced by server."}
-        tool = {"name": f"{provider}_{name}", "description": description,
-                "inputSchema": {"type": "object", "properties": properties,
-                                "required": list(dict.fromkeys([*required, "resource"])),
-                                "additionalProperties": False}}
-        if provider == "instabox" and name == "diagnostics":
-            tool["requires_secret"] = ["diagnostic_key"]
-            tool["description"] += "; available only when diagnostic_key is configured"
+    for spec in TOOL_SPECS[provider].values():
+        properties = _build_tool_properties(spec, for_admin_schema=True)
+        tool = {
+            "name": spec.name,
+            "description": spec.description,
+            "readOnly": spec.read_only,
+            "inputSchema": {
+                "type": "object",
+                "properties": properties,
+                "required": list(dict.fromkeys([*spec.required, "resource"])),
+                "additionalProperties": False,
+            },
+        }
+        if spec.requires_secret:
+            tool["requires_secret"] = list(spec.requires_secret)
+            tool["description"] += "; available only when " + ", ".join(spec.requires_secret) + " is configured"
         tools.append(tool)
 
     resource_item = {
@@ -240,6 +409,16 @@ def validate_connection(provider, settings, secret):
     return clean, secrets
 
 
+def validate_private_key(provider, secret):
+    """Preflight a new or replacement private key without repeating work per call."""
+    if provider != "ssh":
+        return
+    try:
+        ssh_exec.load_private_key(secret["private_key"])
+    except ssh_exec.SSHError as exc:
+        raise InvalidSSHPrivateKey(exc.code) from None
+
+
 def resource_list(provider, settings):
     settings = _settings(provider, settings)
     if provider == "gmail":
@@ -254,15 +433,21 @@ def resource_list(provider, settings):
 def tool_specs(provider, settings, secret=None):
     _settings(provider, settings)
     specs = []
-    for action, (description, properties, required) in TOOLS[provider].items():
-        if provider == "instabox" and action == "diagnostics" and not (secret or {}).get("diagnostic_key"):
+    for spec in TOOL_SPECS[provider].values():
+        if spec.requires_secret and not all((secret or {}).get(field) for field in spec.requires_secret):
             continue
-        properties = dict(properties)
-        if provider == "ssh":
-            properties["unit"] = {"type": "string", "enum": list(settings["services"])}
-        specs.append({"name": f"{provider}_{action}", "description": description,
-                      "inputSchema": {"type": "object", "properties": properties,
-                                      "required": required, "additionalProperties": False}})
+        properties = _build_tool_properties(spec, for_admin_schema=False, settings=settings)
+        specs.append({
+            "name": spec.name,
+            "description": spec.description,
+            "annotations": {"readOnlyHint": spec.read_only},
+            "inputSchema": {
+                "type": "object",
+                "properties": properties,
+                "required": list(spec.required),
+                "additionalProperties": False,
+            },
+        })
     return specs
 
 
@@ -271,23 +456,49 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def _json(url, headers=None, data=None):
+def _classify_http_status(code: int | None) -> str:
+    if code == 429:
+        return "rate_limited"
+    if code == 401:
+        return "reauth_required"
+    if code == 403:
+        return "permission_denied"
+    return "failed"
+
+
+def _json(url, headers=None, data=None, method=None, *, budget=None):
     try:
-        request = Request(url, headers=headers or {}, data=data)
-        with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=8) as response:
-            result = response.read(2 * 1024 * 1024 + 1)
-        if len(result) > 2 * 1024 * 1024:
-            raise ValueError
+        request = Request(url, headers=headers or {}, data=data, method=method)
+        with open_bounded(request, step_timeout=8, budget=budget,
+                          opener_builder=build_opener, no_redirect_cls=NoRedirect) as response:
+            result = read_response_bounded(response, 2 * 1024 * 1024, budget)
         return json.loads(result)
-    except (OSError, ValueError):
-        raise RuntimeError("Upstream request failed") from None
+    except ExecutionTimeout:
+        raise
+    except HTTPError as exc:
+        try:
+            if budget and time.monotonic() >= budget.deadline:
+                raise ExecutionTimeout("Provider request timed out") from None
+            category = _classify_http_status(getattr(exc, "code", None))
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+        raise ProviderError("Upstream request failed", category=category) from None
+    except (URLError, OSError) as exc:
+        if is_timeout_error(exc) or (budget and time.monotonic() >= budget.deadline):
+            raise ExecutionTimeout("Provider request timed out") from None
+        raise ProviderError("Upstream request failed", category="failed") from None
+    except ValueError:
+        raise ProviderError("Upstream request failed", category="failed") from None
 
 
 def _b64(raw):
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
-def _github_token(settings, secret, resource, action):
+def _github_token(settings, secret, resource, action, *, budget=None):
     try:
         key = serialization.load_pem_private_key(secret["private_key"].encode(), password=None)
     except (TypeError, ValueError):
@@ -302,41 +513,59 @@ def _github_token(settings, secret, resource, action):
                "Accept": "application/vnd.github+json", "User-Agent": "cred-broker",
                "X-GitHub-Api-Version": "2022-11-28"}
     owner, repo = resource.split("/")
-    installation = _json(f"{HEAD}/repos/{owner}/{repo}/installation", headers)
+    installation = _json(f"{HEAD}/repos/{owner}/{repo}/installation", headers, budget=budget)
     if not isinstance(installation, dict) or installation.get("id") != settings["installation_id"]:
         raise RuntimeError("Repository is outside the configured GitHub App installation")
-    permissions = {"contents": "contents", "issues": "issues", "pulls": "pull_requests", "test": "metadata"}
-    data = json.dumps({"repositories": [repo], "permissions": {permissions[action]: "read"}}).encode()
-    result = _json(f"{HEAD}/app/installations/{settings['installation_id']}/access_tokens", headers, data)
+    permissions = {
+        "contents": {"contents": "read"}, "issues": {"issues": "read"},
+        "pulls": {"pull_requests": "read"}, "test": {"metadata": "read"},
+        "write_file": {"contents": "write"},
+        "create_issue": {"issues": "write"}, "comment_issue": {"issues": "write"},
+        "close_issue": {"issues": "write"},
+        "comment_pr": {"pull_requests": "write"}, "close_pr": {"pull_requests": "write"},
+        "merge_pr": {"contents": "write"},
+    }
+    data = json.dumps({"repositories": [repo], "permissions": permissions[action]}).encode()
+    result = _json(f"{HEAD}/app/installations/{settings['installation_id']}/access_tokens", headers, data,
+                   budget=budget)
     if not isinstance(result, dict) or not isinstance(result.get("token"), str):
         raise RuntimeError("GitHub App token request failed")
     return {**headers, "Authorization": f"Bearer {result['token']}"}
 
 
-def _github_call(action, resource, args, settings, secret):
+def _github_call(action, resource, args, settings, secret, *, budget=None):
     path = args.get("path", "")
-    if action == "contents" and path:
+    if action in {"contents", "write_file"} and path:
         segments = path.split("/")
         if any(not value or value in {".", ".."} or "\\" in value for value in segments):
             raise ValueError("Invalid repository path")
+        if action == "write_file" and segments[0].lower() == ".github":
+            raise PermissionError("GitHub configuration files are outside this connection's write scope")
         path = "/" + "/".join(quote(value, safe="") for value in segments)
-    headers = _github_token(settings, secret, resource, action)
+    if action == "write_file":
+        encoded_content = args["content"].encode("utf-8")
+        if len(encoded_content) > 40 * 1024:
+            raise ValueError("Repository file content is outside the allowed size")
+        sha = args.get("sha")
+        if sha is not None and not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+            raise ValueError("Invalid repository file version")
+    headers = _github_token(settings, secret, resource, action, budget=budget)
     url = f"{HEAD}/repos/{resource}"
     if action == "test":
-        result = _json(url, headers)
+        result = _json(url, headers, budget=budget)
         if not isinstance(result, dict) or str(result.get("full_name", "")).lower() != resource:
             raise RuntimeError("Repository check failed")
         return {"ok": True, "repository": resource}
     ephemeral = {"installation_token": headers["Authorization"].removeprefix("Bearer ")}
     if action == "contents":
-        raw = _json(f"{url}/contents{path}", headers)
+        raw = _json(f"{url}/contents{path}", headers, budget=budget)
         if isinstance(raw, list):
-            result = {"entries": [{key: row.get(key) for key in ("name", "path", "type", "size")}
+            result = {"entries": [{key: row[key] for key in ("name", "path", "type", "size", "sha") if key in row}
                                   for row in raw[:100] if isinstance(row, dict)]}
             return _redact(result, ephemeral)
         if not isinstance(raw, dict):
             raise RuntimeError("Unexpected GitHub response")
-        result = {key: raw.get(key) for key in ("name", "path", "type", "size")}
+        result = {key: raw[key] for key in ("name", "path", "type", "size", "sha") if key in raw}
         if raw.get("type") == "file" and raw.get("encoding") == "base64" and isinstance(raw.get("content"), str):
             try:
                 data = base64.b64decode("".join(raw["content"].split()), validate=True)
@@ -344,7 +573,68 @@ def _github_call(action, resource, args, settings, secret):
             except ValueError:
                 raise RuntimeError("Unexpected GitHub content encoding") from None
         return _redact(result, ephemeral)
-    raw = _json(f"{url}/{action}?" + urlencode({"per_page": args.get("limit", 20)}), headers)
+    if action == "write_file":
+        content = args["content"]
+        sha = args.get("sha")
+        body = {"message": args["message"], "content": base64.b64encode(encoded_content).decode("ascii")}
+        if sha:
+            body["sha"] = sha
+        raw = _json(url + "/contents" + path, headers, json.dumps(body).encode(), method="PUT", budget=budget)
+        if not isinstance(raw, dict) or not isinstance(raw.get("content"), dict):
+            raise RuntimeError("Unexpected GitHub file response")
+        file = raw["content"]
+        commit = raw.get("commit") if isinstance(raw.get("commit"), dict) else {}
+        return _redact({"path": file.get("path"), "sha": file.get("sha"), "commit_sha": commit.get("sha"),
+                        "html_url": file.get("html_url")}, ephemeral)
+    if action == "create_issue":
+        body = {"title": args["title"]}
+        if "body" in args:
+            body["body"] = args["body"]
+        raw = _json(url + "/issues", headers, json.dumps(body).encode(), method="POST", budget=budget)
+        if not isinstance(raw, dict):
+            raise RuntimeError("Unexpected GitHub issue response")
+        return _redact({"number": raw.get("number"), "title": raw.get("title"),
+                        "state": raw.get("state"), "html_url": raw.get("html_url")}, ephemeral)
+    if action in {"comment_issue", "comment_pr"}:
+        if action == "comment_issue":
+            number = args["issue_number"]
+            target = _json(f"{url}/issues/{number}", headers, budget=budget)
+            if not isinstance(target, dict) or "pull_request" in target:
+                raise PermissionError("Target number is a pull request, outside issue tool scope")
+        else:
+            number = args["pull_number"]
+            target = _json(f"{url}/pulls/{number}", headers, budget=budget)
+            if not isinstance(target, dict):
+                raise PermissionError("Target number is not a pull request")
+        raw = _json(f"{url}/issues/{number}/comments", headers,
+                    json.dumps({"body": args["body"]}).encode(), method="POST", budget=budget)
+        if not isinstance(raw, dict):
+            raise RuntimeError("Unexpected GitHub comment response")
+        return _redact({"id": raw.get("id"), "html_url": raw.get("html_url")}, ephemeral)
+    if action in {"close_issue", "close_pr"}:
+        if action == "close_issue":
+            number = args["issue_number"]
+            target = _json(f"{url}/issues/{number}", headers, budget=budget)
+            if not isinstance(target, dict) or "pull_request" in target:
+                raise PermissionError("Target number is a pull request, outside issue tool scope")
+            kind = "issues"
+        else:
+            kind, number = "pulls", args["pull_number"]
+        raw = _json(f"{url}/{kind}/{number}", headers,
+                    json.dumps({"state": "closed"}).encode(), method="PATCH", budget=budget)
+        if not isinstance(raw, dict):
+            raise RuntimeError("Unexpected GitHub close response")
+        return _redact({"number": raw.get("number"), "state": raw.get("state"),
+                        "html_url": raw.get("html_url")}, ephemeral)
+    if action == "merge_pr":
+        body = {"merge_method": args.get("merge_method", "merge")}
+        raw = _json(f"{url}/pulls/{args['pull_number']}/merge", headers,
+                    json.dumps(body).encode(), method="PUT", budget=budget)
+        if not isinstance(raw, dict):
+            raise RuntimeError("Unexpected GitHub merge response")
+        return _redact({"merged": raw.get("merged"), "sha": raw.get("sha"),
+                        "message": raw.get("message")}, ephemeral)
+    raw = _json(f"{url}/{action}?" + urlencode({"per_page": args.get("limit", 20)}), headers, budget=budget)
     if not isinstance(raw, list):
         raise RuntimeError("Unexpected GitHub response")
     result = {"items": [
@@ -355,8 +645,8 @@ def _github_call(action, resource, args, settings, secret):
     return _redact(result, ephemeral)
 
 
-def _process(argv, env, timeout=15):
-    deadline = time.monotonic() + timeout
+def _process(argv, env, timeout=15, *, budget=None):
+    deadline = time.monotonic() + (budget.timeout(timeout) if budget else timeout)
     with subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, start_new_session=True) as process:
         try:
@@ -366,22 +656,38 @@ def _process(argv, env, timeout=15):
                 while True:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0 or not event.select(remaining):
-                        raise RuntimeError("Provider process timed out")
+                        raise ExecutionTimeout("Provider process timed out")
                     chunk = os.read(process.stdout.fileno(), 4096)
                     if not chunk:
                         break
                     output.extend(chunk)
-                    if len(output) > LIMIT:
+                    if len(output) > LIMIT or (budget and len(output) > budget.max_output):
                         raise RuntimeError("Provider output exceeded the limit")
                 return process.wait(timeout=max(0, deadline - time.monotonic())), bytes(output)
-        except (OSError, subprocess.TimeoutExpired):
+        except ExecutionTimeout:
+            raise
+        except subprocess.TimeoutExpired:
+            raise ExecutionTimeout("Provider process timed out") from None
+        except OSError:
             raise RuntimeError("Provider command failed") from None
         finally:
-            if process.poll() is None:
+            # The leader may exit while a descendant still holds stdout open.
+            # Always target the session/process group, even when poll() says
+            # the leader has already exited, then reap the leader ourselves.
+            try:
                 os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                # Preserve leader cleanup if group signaling itself fails.
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+            process.wait()
 
 
-def _ssh_call(action, args, settings, secret):
+def _ssh_call(action, args, settings, secret, *, budget=None):
     unit = args["unit"]
     if unit not in settings["services"]:
         raise PermissionError("Service unit is outside this connection")
@@ -403,13 +709,13 @@ def _ssh_call(action, args, settings, secret):
             "-oPasswordAuthentication=no", "-oKbdInteractiveAuthentication=no",
             "-i", str(key), "-p", str(settings["port"]), "-l", settings["user"], "--",
             settings["host"], remote
-        ], {"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+        ], {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, budget=budget)
     if code == 255:
         raise RuntimeError("SSH connection failed")
     return {"exit_status": code, "stdout": output.decode("utf-8", "replace")}
 
 
-def _instabox_call(resource, secret, action="describe", arguments=None):
+def _instabox_call(resource, secret, action="describe", arguments=None, *, budget=None):
     config = os.environ.get("CB_INSTABOX_CLI", "/usr/local/bin/instabox")
     binary = config if os.path.isabs(config) else shutil.which(config, path="/usr/local/bin:/usr/bin:/bin")
     if not binary:
@@ -427,7 +733,7 @@ def _instabox_call(resource, secret, action="describe", arguments=None):
     with tempfile.TemporaryDirectory(prefix="cred-broker-instabox-") as directory:
         env = {"HOME": directory, "XDG_CONFIG_HOME": directory, "PATH": "/usr/local/bin:/usr/bin:/bin",
                "INSTABOX_API_KEY": secret["diagnostic_key" if diagnostic else "read_key"], "INSTABOX_NO_TELEMETRY": "1", "LC_ALL": "C"}
-        code, output = _process(argv, env)
+        code, output = _process(argv, env, budget=budget)
     try:
         row = json.loads(output) if code == 0 else None
     except ValueError:
@@ -449,10 +755,10 @@ def _instabox_call(resource, secret, action="describe", arguments=None):
 
 def _redact(result, secrets):
     if isinstance(result, str):
-        for secret in secrets.values():
-            for part in {secret}:
-                if part:
-                    result = result.replace(part, "***")
+        values = sorted({value for value in secrets.values() if isinstance(value, str) and value},
+                        key=len, reverse=True)
+        for part in values:
+            result = result.replace(part, "***")
         return result
     if isinstance(result, list):
         return [_redact(item, secrets) for item in result]
@@ -461,51 +767,71 @@ def _redact(result, secrets):
     return result
 
 
-def call(provider, action, resource, arguments, settings, secret):
+def call(provider, action, resource, arguments, settings, secret, *, budget=None,
+         cache_key=None, credential_version=1):
     settings, secret = validate_connection(provider, settings, secret)
     if resource not in {row["id"] for row in resource_list(provider, settings)}:
         raise PermissionError("Resource is outside this connection")
     prefix = provider + "_"
     if action.startswith(prefix):
         action = action[len(prefix):]
-    if action not in TOOLS[provider]:
+    spec = TOOL_SPECS[provider].get(action)
+    if spec is None:
         raise PermissionError("Unsupported provider action")
-    _, properties, required = TOOLS[provider][action]
+    properties, required = spec.properties, spec.required
     arguments = _fields(arguments, tuple(required), tuple(properties))
     for key, value in arguments.items():
-        if properties[key]["type"] == "integer":
+        field = properties[key]
+        if field["type"] == "integer":
             if type(value) is not int:
                 raise ValueError("Invalid integer argument")
-            _number(value, properties[key].get("maximum", 100))
+            minimum = field.get("minimum", 1)
+            maximum = field.get("maximum", 100)
+            if not minimum <= value <= maximum:
+                raise ValueError("Invalid numeric setting")
         else:
-            _string(value, UNIT if key == "unit" else None, properties[key].get("maxLength", 2048))
-            if "enum" in properties[key] and value not in properties[key]["enum"]:
+            _string(value, field.get("pattern"), field.get("maxLength", 2048))
+            if "minLength" in field and len(value) < field["minLength"]:
+                raise ValueError("Invalid text")
+            if "enum" in field and value not in field["enum"]:
                 raise ValueError("Unsupported argument value")
     if provider == "ssh":
-        result = _ssh_call(action, arguments, settings, secret)
+        result = _ssh_call(action, arguments, settings, secret, budget=budget)
     elif provider == "github":
-        result = _github_call(action, resource, arguments, settings, secret)
+        result = _github_call(action, resource, arguments, settings, secret, budget=budget)
     elif provider == "instabox":
-        result = _instabox_call(resource, secret, action, arguments)
+        result = _instabox_call(resource, secret, action, arguments, budget=budget)
     else:
         from . import provider_gmail
-        result = provider_gmail.call(action, resource, arguments, settings, secret)
-    return _redact(result, secret)
+        extra = {"cache_key": cache_key, "credential_version": credential_version} if cache_key is not None else {}
+        result = provider_gmail.call(action, resource, arguments, settings, secret, budget=budget, **extra)
+    result = _redact(result, secret)
+    try:
+        result_size = len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    except (TypeError, ValueError):
+        raise RuntimeError("Provider returned an invalid result") from None
+    if result_size > RESULT_LIMIT:
+        raise RuntimeError("Provider result exceeded the limit")
+    if budget is not None:
+        budget.check_output(result_size)
+    return result
 
 
-def test_connection(provider, settings, secret):
+def test_connection(provider, settings, secret, *, budget=None,
+                    cache_key=None, credential_version=1):
     settings, secret = validate_connection(provider, settings, secret)
     if provider == "gmail":
         from . import provider_gmail
-        return _redact(provider_gmail.test_connection(settings, secret), secret)
+        extra = {"cache_key": cache_key, "credential_version": credential_version} if cache_key is not None else {}
+        return _redact(provider_gmail.test_connection(settings, secret, budget=budget, **extra), secret)
     for row in resource_list(provider, settings):
         resource = row["id"]
         if provider == "github":
-            _github_call("test", resource, {}, settings, secret)
+            _github_call("test", resource, {}, settings, secret, budget=budget)
         elif provider == "instabox":
-            _instabox_call(resource, secret)
+            _instabox_call(resource, secret, budget=budget)
         else:
-            result = _ssh_call("status", {"unit": settings["services"][0]}, settings, secret)
+            result = _ssh_call("status", {"unit": settings["services"][0]}, settings, secret, budget=budget)
             if result["exit_status"] != 0 or "LoadState=loaded" not in result["stdout"].splitlines():
                 raise RuntimeError("SSH unit check failed")
     return {"ok": True}

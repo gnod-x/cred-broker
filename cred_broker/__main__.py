@@ -10,12 +10,24 @@ def main() -> None:
         from .doctor import run
 
         raise SystemExit(run())
+    if sys.argv[1:2] == ["status"]:
+        from .status_cmd import run
+
+        raise SystemExit(run(sys.argv[2:]))
     if sys.argv[1:2] == ["backup-check"]:
         from .backup_check import run
 
         raise SystemExit(run(sys.argv[2:]))
+    if sys.argv[1:2] == ["rotate-key"]:
+        from .key_rotate import run
+
+        raise SystemExit(run(sys.argv[2:]))
     if sys.argv[1:]:
-        raise SystemExit("用法: python -m cred_broker [doctor | backup-check --db PATH --key PATH]")
+        raise SystemExit(
+            "用法: python -m cred_broker "
+            "[doctor | status [--json] | backup-check --db PATH --key PATH | "
+            "rotate-key --db PATH --old-key PATH --new-key PATH [--dry-run] [--generate-new-key]]"
+        )
     import uvicorn
 
     from .app import create_app
@@ -25,7 +37,7 @@ def main() -> None:
     host, _, port = cfg.binding.rpartition(":")
     app = create_app(cfg)
 
-    # 若以 root 启动（便于读取 0400 主密钥后降权），先绑定再切换用户
+    # 服务应由非 root 专用账号运行（systemd User=broker / 容器 UID 10001）；此处绑定配置的 IPv4 地址
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind((host or "127.0.0.1", int(port)))

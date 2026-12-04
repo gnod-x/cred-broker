@@ -27,6 +27,7 @@ from .control import Control
 from .control_api import register_control_api
 from .google_oauth import GoogleSettings, register_google_oauth
 from .mcp import register_mcp
+from .observability import BrokerMetrics, sanitize_request_id
 from .origin import canonical_public_origin as _canonical_public_origin
 from .startup import prepare_store
 from .security import HttpSecurityMiddleware, HttpSecurityPolicy
@@ -86,12 +87,17 @@ def create_app(cfg: Config) -> FastAPI:
 
     @app.middleware("http")
     async def browser_security(request: Request, call_next):
+        request_id = getattr(request.state, "request_id", None) or sanitize_request_id(request.headers.get("x-request-id"))
+        request.state.request_id = request_id
         path = request.url.path
         legacy = (path == "/admin/legacy" or path.startswith("/mcp/")
                   or (path.startswith("/admin/api/") and not path.startswith("/admin/api/v1/")))
         if legacy and not cfg.legacy_enabled:
-            return JSONResponse({"detail": "旧版接口未启用"}, status_code=404)
+            resp = JSONResponse({"detail": "旧版接口未启用"}, status_code=404)
+            resp.headers["X-Request-Id"] = request_id
+            return resp
         response = await call_next(request)
+        response.headers["X-Request-Id"] = request_id
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         # no-referrer turns Chromium form POST Origin into "null", breaking same-origin CSRF checks.
@@ -115,6 +121,14 @@ def create_app(cfg: Config) -> FastAPI:
     # ---------- 鉴权 ----------
 
     sessions = AdminAuth()
+    metrics = BrokerMetrics()
+
+    def browser_credential_matches(value: str) -> bool:
+        if not value:
+            return False
+        if secrets.compare_digest(value.encode(), cfg.admin_token.encode()):
+            return True
+        return bool(cfg.admin_password) and secrets.compare_digest(value.encode(), cfg.admin_password.encode())
 
     def admin_ok(request: Request) -> bool:
         if sessions.valid(request.cookies.get(cfg.session_cookie)):
@@ -124,17 +138,20 @@ def create_app(cfg: Config) -> FastAPI:
 
     def require_admin(request: Request) -> None:
         if not admin_ok(request):
+            metrics.record_auth_rejection("admin_api_unauthorized")
             raise HTTPException(401, "需要管理员登录")
 
     def require_browser_admin(request: Request) -> None:
         if not sessions.valid(request.cookies.get(cfg.session_cookie)):
+            metrics.record_auth_rejection("admin_api_unauthorized")
             raise HTTPException(401, "请先登录管理界面")
 
-    control = Control(store)
+    control = Control(store, execution_timeout=cfg.request_timeout, max_output=cfg.max_output_bytes, metrics=metrics)
     google_settings = GoogleSettings.load()
-    register_control_api(app, control, require_admin, google_oauth_enabled=google_settings is not None)
+    register_control_api(app, control, require_admin, google_oauth_enabled=google_settings is not None,
+                         metrics=metrics, active_sessions_fn=sessions.active_count)
     register_google_oauth(app, control, require_browser_admin, google_settings)
-    register_mcp(app, control, security_policy=policy)
+    register_mcp(app, control, security_policy=policy, metrics=metrics)
 
     def resolve_ai(authorization: str | None) -> tuple[dict, object]:
         if not authorization or not authorization.lower().startswith("bearer "):
@@ -157,13 +174,15 @@ def create_app(cfg: Config) -> FastAPI:
     async def login(request: Request):
         peer = request.client.host if request.client else "unknown"
         if not sessions.admit_login(peer):
+            metrics.record_auth_rejection("admin_login_rate_limited")
             response = page(request, "login.html", {"error": "登录尝试过多，请一分钟后重试"}, status_code=429)
             response.headers["Retry-After"] = str(LOGIN_WINDOW)
             return response
         form = await request.form()
         token = str(form.get("token", ""))
-        if not secrets.compare_digest(token.encode(), cfg.admin_token.encode()):
-            return page(request, "login.html", {"error": "令牌不正确"}, status_code=401)
+        if not browser_credential_matches(token):
+            metrics.record_auth_rejection("admin_login_failed")
+            return page(request, "login.html", {"error": "管理密码或令牌不正确"}, status_code=401)
         resp = RedirectResponse("/admin", status_code=303)
         resp.set_cookie(
             cfg.session_cookie, sessions.issue(request.cookies.get(cfg.session_cookie, "")),

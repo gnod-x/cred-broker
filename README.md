@@ -1,6 +1,6 @@
 # Cred Broker · 授权中心
 
-[English overview](README.en.md) · [贡献指南](CONTRIBUTING.md) · [集成指南](docs/integration.md)
+[English overview](README.en.md) · [贡献指南](CONTRIBUTING.md) · [安全政策](SECURITY.md) · [集成指南](docs/integration.md)
 
 一个可自部署的开源授权网关：连接 Gmail、SSH、GitHub 和 Instabox，按资源、工具和有效期把权限交给 AI。服务负责使用真实凭证，AI 获得的是可撤销的短期网关令牌。
 
@@ -8,7 +8,7 @@
 
 ![v0.2.0 连接目录与服务授权入口](docs/images/console-v020.png)
 
-**v0.3.1 已发布并部署，是安全与正确性改造的第一批，范围为 T00–T03。** 本批加入已有库启动失败关闭、空库密钥配对 unproven、精确 Host/Origin 与实际请求体预算、本地业务和审计同事务，以及结果未知时不自动重试的流程。它没有完成整份 17 张任务卡，也没有把本机 LAN 切换为 HTTPS。公开制品与本机部署结果见[版本说明](docs/releases/v0.3.1.md)和[验收记录](docs/validation.md)，后续范围见[改造计划](docs/ai-refactor-plan-2026-11-25.md)。v0.3.0 的历史公开镜像与运维能力见[历史版本说明](docs/releases/v0.3.0.md)。
+**本机当前运行 v0.4.0**（唯一应用回滚 `/opt/cred-broker-releases/v0.3.2`）。本版本在启动保护、精确入口/请求体预算、本地事务与 SSH 私钥文件选择（≤32 KiB）基础上，落地共享绝对执行预算 `ExecutionBudget`、单一 `ToolSpec` 真源与 GitHub 按工具最小权限写/PR 合并扩展、连接更新/冲突保护、独立 `scoped_schema_meta`（版本 `2`）版本门禁/游标分页/授权清理（`grants/prune`）、分类连接健康与 Gmail 单飞缓存、离线主密钥轮换（`rotate-key`）、`X-Request-Id` / `/admin/api/v1/metrics` 与 `status [--json]` 运维诊断；完整验证与未覆盖边界见[验收记录](docs/validation.md)。
 
 ## 已实现
 
@@ -16,7 +16,7 @@
 |---|---|---|
 | Gmail | 自己的 Google OAuth 客户端、浏览器同意 | 搜索邮件、读取正文；仅 `gmail.readonly` |
 | SSH | 专用私钥、固定主机公钥、非 root 账号 | 指定 systemd 服务的状态与最近日志 |
-| GitHub | GitHub App 安装与 RSA 私钥 | 选定仓库的文件、Issue、PR，只读 |
+| GitHub | GitHub App 安装与 RSA 私钥 | 按仓库和 MCP 工具精确选择只读、内容写入、Issue/PR 协作及 PR 合并 |
 | Instabox | 官方 API Key | 指定机器的状态；可选独立密钥开放运行时长、磁盘和内存诊断 |
 | 飞书、Instagram | 尚未接入 | 目录中显示图标和「暂不支持」，无法建立连接 |
 
@@ -32,12 +32,13 @@ cd cred-broker
 cp .env.example .env
 chmod 600 .env
 python3 -c 'import secrets; print(secrets.token_urlsafe(32))'
-# 把生成的随机值填入 .env 的 CB_ADMIN_TOKEN。
+# 把生成的随机值填入 .env 的 CB_ADMIN_TOKEN；它用于管理 API 和应急登录。
+# 可选：另设一个至少 12 个字符的易记密码供浏览器登录，例如 CB_ADMIN_PASSWORD="你的长密码"。
 docker compose up -d --pull always --no-build
 docker compose ps
 ```
 
-浏览器打开 **http://localhost:8765**，用刚设置的管理令牌登录。Compose 默认只把端口映射到宿主机回环地址。远程访问可使用 SSH 转发：
+浏览器打开 **http://localhost:8765**，可用 `CB_ADMIN_PASSWORD` 或 `CB_ADMIN_TOKEN` 登录。Compose 默认只把端口映射到宿主机回环地址。远程访问可使用 SSH 转发：
 
 ```bash
 ssh -N -L 8765:127.0.0.1:8765 your-user@your-server
@@ -64,13 +65,13 @@ Linux/systemd 部署可用 `sudo bash deploy.sh`，默认安装到 `/opt/cred-br
 3. 在 `.env` 中同时设置 `CB_GOOGLE_CLIENT_ID`、`CB_GOOGLE_CLIENT_SECRET`、`CB_GOOGLE_REDIRECT_URI`，然后运行 `docker compose up -d`。
 4. 在连接目录选择 Gmail，通过 Google 页面同意只读权限。
 
-采用随机 state、浏览器绑定 cookie、PKCE S256 和十分钟时限；回调只能使用一次。客户端 secret、refresh token 和连接配置在数据库中加密，access token 只用于当前调用。发信、删除邮件和附件下载未开放。
+采用随机 state、浏览器绑定 cookie、PKCE S256 和十分钟时限；回调只能使用一次。客户端 secret、refresh token 和连接配置在数据库中加密；刷新得到的短期 access token 仅在单进程内存中按 `(连接, credential_version)` 有界（128 项）单飞缓存以减少重复刷新，凭证更新或断开连接时立即失效，且每次调用仍核对 profile 邮箱一致。发信、删除邮件和附件下载未开放。
 
 Gmail 正文只读权限属于 Google 的 restricted scopes。供自己部署与使用的测试应用仍受 Google 测试用户、令牌期限等规则约束；共用的公开 OAuth 应用需要按 Google 要求完成验证，可能涉及额外评估。请参考 [Gmail scopes](https://developers.google.com/workspace/gmail/api/auth/scopes) 和 [OAuth verification](https://developers.google.com/identity/protocols/oauth2/production-readiness/restricted-scope-verification)。测试状态通常会影响 refresh token 寿命，失效后重新连接。
 
 ### SSH 与普通云主机
 
-先创建只能读取目标服务状态和必要日志的专用非 root 账号，安装它的公钥。管理台填写主机、端口、账号、私钥、目标主机公钥及允许查询的 `*.service` 名称。
+先创建只能读取目标服务状态和必要日志的专用非 root 账号，安装它的公钥。管理台填写主机、端口、账号、目标主机公钥及允许查询的 `*.service` 名称；SSH 私钥可以粘贴，也可以从文件选择（包括无扩展名的 `id_ed25519`）。浏览器会把文件内容填入私钥框，创建或编辑连接时沿用现有校验与加密保存流程；文件最大 32 KiB，提交后立即清空表单引用。管理台同时支持连接名称/设置/密钥更新；SSH 私钥在保存前校验格式，当前不支持带口令私钥；更换主机或服务范围前需先撤销仍有效的授权。
 
 主机公钥格式为 `ssh-ed25519 AAAA...` 等公钥本体；通过可信控制台或已有可信连接核对指纹，不能只因 `ssh-keyscan` 输出了一个 key 就信任它。运行中始终严格验证固定主机公钥，并禁用 SSH agent、交互认证及转发。
 
@@ -78,11 +79,11 @@ Gmail 正文只读权限属于 Google 的 restricted scopes。供自己部署与
 
 ### GitHub
 
-创建自己的 GitHub App，设置需要的只读 repository permissions：Contents、Issues、Pull requests，以及必要的 Metadata。安装时只选择允许访问的仓库，再生成 App RSA 私钥。
+创建自己的 GitHub App，设置 repository permissions：Contents、Issues、Pull requests 为 Read and write，Metadata 保持只读/默认必需；不要启用 Administration、Actions 或删除仓库权限。安装时只选择允许访问的仓库，再生成 App RSA 私钥。GitHub App 权限是服务可申请权限的上限，安装范围也是上限。
 
-在管理台填写 App ID、Installation ID、`owner/repository` 清单和 PEM 私钥。每次动作申请只限当前仓库和权限的短期 installation token，并核对仓库属于登记的 installation。无需配置 GitHub OAuth 回调或接收 webhook。
+在管理台填写 App ID、Installation ID、`owner/repository` 清单和 PEM 私钥。授权时按需勾选具体工具。每次动作都核对仓库属于登记的 installation，并只申请当前仓库、当前操作所需权限的短期 installation token：读取内容/Issue/PR、创建或更新文件、创建/评论/关闭 Issue、评论/关闭/合并 PR。文件创建/更新会直接向仓库默认分支提交，限制为最多 40 KiB，不能删除文件，也禁止写 `.github/` 配置目录；PR 合并仅接受 merge、squash 或 rebase，最终仍受 GitHub 分支保护和仓库规则约束。内容更新需传从读取结果取得的文件 SHA，防止覆盖期间被他人修改的版本；新文件创建时省略 SHA。
 
-首版不提供 push、建仓库、提交 Issue/PR 或合并权限。你的 GitHub SSH 登录也不自动成为网关的 GitHub App 连接。
+不提供仓库创建/删除、设置管理、Actions 管理、workflow 修改、任意 git push、Issue/PR 删除或 PR 审批。即使 GitHub App 配置了更大权限，网关也不会开放未列出的操作。你的 GitHub SSH 登录也不自动成为网关的 GitHub App 连接。
 
 ### Instabox
 
@@ -108,7 +109,7 @@ MCP 地址为 `http://localhost:8765/mcp`，认证头为 `Authorization: Bearer 
 
 管理台签发窗口会给出通用配置片段。片段只包含 MCP URL 和 `Bearer ${CRED_BROKER_TOKEN}` 占位符；不要把管理员令牌或实际网关令牌提交到仓库。当前仓库只验证标准 HTTP 请求和官方 MCP SDK 回环流程，不宣称已经兼容某个具体第三方客户端。
 
-管理员可在 `GET /admin/api/v1/ready` 查看版本、存储、已加载主密钥、`key_pairing` 和必需表/列状态。启动时扫描所有已有密文，配对为 verified 或 unproven；空库没有可供证明的密文，必须为 unproven。readiness 不在每次请求重新全库解密，也不检查外部 provider，不代表连接可用。连接目录中的“测试连接”是管理员显式触发的 provider 检查；结果只保存最近一次成功/失败时间和状态。
+管理员可在 `GET /admin/api/v1/ready` 查看版本、存储、已加载主密钥、`key_pairing`、`schema_version` 和迁移状态，或在 `GET /admin/api/v1/metrics` 查看进程内低基数指标快照（含认证拒绝计数与按类别累计的调用计数/毫秒耗时，不含凭证或高基数标签）。所有响应（含入口拒绝响应）均携带清洗后的 `X-Request-Id`。启动时扫描所有已有密文，配对为 verified 或 unproven；空库没有可供证明的密文，必须为 unproven。readiness 不在每次请求重新全库解密，也不检查外部 provider，不代表连接可用。连接目录中的“测试连接”是管理员显式触发的 provider 检查，记录 `health` 及分类 `health_status`（`untested` / `ok` / `rate_limited` / `reauth_required` / `permission_denied` / `identity_mismatch` / `timeout` / `failed`）。连接、授权与审计清单均支持可选 `limit` / `cursor` 游标分页；清理已撤销或历史过期授权可使用 `POST /admin/api/v1/grants/prune`（默认 dry-run 且保护活跃授权）。
 
 集成方可用管理员认证的 `GET /admin/api/v1/providers/{provider}/schema` 获取连接表单和能力描述。返回值只包含非秘密 JSON Schema、OAuth/API key 认证模式、工具参数和资源约束；secret 字段仅描述字段名并标记 `writeOnly`，不会返回客户端 secret、私钥或 token。SSH 的资源以已创建连接的 `connection.resources` 为准，不能由通用正则推断主机范围。
 
@@ -116,7 +117,10 @@ MCP 地址为 `http://localhost:8765/mcp`，认证头为 `Authorization: Bearer 
 
 ```bash
 docker compose exec cred-broker python -m cred_broker doctor
-# 源码运行：在已配置 CB_* 的同一环境执行 python -m cred_broker doctor
+docker compose exec cred-broker python -m cred_broker status --json
+# 源码运行：在已配置 CB_* 的同一环境执行 python -m cred_broker doctor / status --json
+# 停服离线主密钥轮换（先停写备份、无 WAL/SHM/journal 旁路文件）：
+python -m cred_broker rotate-key --db /secure/offline/broker.db --old-key /secure/offline/master.key --new-key /secure/offline/master.new.key --generate-new-key --dry-run
 ```
 
 doctor 检查本地配置、文件属主和 0400/0600 权限；不创建密钥、不外联、不打印秘密。无辅助文件的独立数据库执行 quick_check 和共享密文/JSON 配对检查；live WAL/SHM/journal 明确跳过完整性及配对检查，提示使用独立备份。key-only/db-only 部分安装均报错。正式启动还会进行 WAL 感知的只读预检，不依赖操作者先运行 doctor。
@@ -158,6 +162,7 @@ curl -sS http://localhost:8765/mcp \
 | 配置 | 默认值 / 用途 |
 |---|---|
 | `CB_ADMIN_TOKEN` | 必填，独立随机管理令牌 |
+| `CB_ADMIN_PASSWORD` | 可选，至少 12 个字符，仅用于浏览器管理登录；不接受为 API 的 `X-Admin-Token` |
 | `CB_DATA_DIR` | `/var/lib/cred-broker`，数据库和主密钥 |
 | `CB_BIND` | 源码运行 `127.0.0.1:8765`；容器内部 `0.0.0.0:8765` |
 | `CB_PUBLIC_ORIGIN` | 默认空；TLS 反向代理时设为精确的外部 origin，如 `https://broker.example.com` |
@@ -202,6 +207,7 @@ python3 -m venv .venv
 .venv/bin/python -IB tests/test_startup.py
 .venv/bin/python -IB tests/test_http_security.py
 .venv/bin/python -IB tests/test_release_regressions.py
+.venv/bin/python -IB tests/test_enterprise.py
 ```
 
 测试使用隔离数据库、假凭证与 mock upstream。SDK 测试启动临时回环 HTTP 服务器，通过官方 MCP Python 客户端完成握手、发现、调用和撤销验证。真实 Gmail、GitHub App 与 Instabox 账号授权需要部署者提供；mock 通过不代表那些账号已经连接。
@@ -209,7 +215,7 @@ python3 -m venv .venv
 浏览器测试需要 `.venv/bin/python -m playwright install --with-deps chromium`，并启动专用 fixture：
 
 ```bash
-export CB_TEST_FIXTURE=1 CB_TEST_ADMIN_TOKEN=browser-fixture-only CB_ADMIN_TOKEN=browser-fixture-only
+export CB_TEST_FIXTURE=1 CB_TEST_ADMIN_TOKEN=browser-fixture-only-not-a-real-token-01 CB_ADMIN_TOKEN=browser-fixture-only-not-a-real-token-01
 export CB_DATA_DIR=/tmp/cred-broker-browser-fixture
 .venv/bin/python -m uvicorn tests.browser_fixture:app --host 127.0.0.1 --port 18765
 # 在另一终端保留同样的 CB_TEST_FIXTURE / CB_TEST_ADMIN_TOKEN 设置：

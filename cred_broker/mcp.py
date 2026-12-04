@@ -6,18 +6,34 @@ from fastapi import HTTPException, Request, Response
 
 from fastapi.responses import JSONResponse
 from . import __version__
-from .control import OutcomeUnknown
+from .control import OutcomeUnknown, ProviderOverloaded, ProviderTimedOut
 from .security import HttpBodyError, HttpSecurityPolicy, read_http_body
 
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
+MAX_MCP_RESPONSE = 65536
+
+
+def _json_response(payload, status_code=200):
+    response = JSONResponse(payload, status_code=status_code)
+    if len(response.body) <= MAX_MCP_RESPONSE:
+        return response
+    ident = payload.get("id") if isinstance(payload, dict) else None
+    try:
+        encoded_ident = json.dumps(ident, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError):
+        encoded_ident = b"x" * 129
+    if len(encoded_ident) > 128:
+        ident = None
+    return JSONResponse({"jsonrpc": "2.0", "id": ident,
+                         "error": {"code": -32603, "message": "Tool response exceeded the limit"}})
 
 
 def _error(code, message, ident=None, status=200):
-    return JSONResponse({"jsonrpc": "2.0", "id": ident, "error": {"code": code, "message": message}},
-                        status_code=status)
+    return _json_response({"jsonrpc": "2.0", "id": ident, "error": {"code": code, "message": message}},
+                          status_code=status)
 
 
-def register_mcp(app, control, security_policy=None):
+def register_mcp(app, control, security_policy=None, metrics=None):
     policy = security_policy or HttpSecurityPolicy()
     @app.get("/mcp")
     def mcp_stream():
@@ -33,6 +49,8 @@ def register_mcp(app, control, security_policy=None):
         grant = await asyncio.to_thread(control.resolve, token)
         unauthorized = {"WWW-Authenticate": "Bearer"}
         if grant is None:
+            if metrics is not None:
+                metrics.record_auth_rejection("mcp_unauthorized")
             raise HTTPException(401, "Unauthorized", headers=unauthorized)
         version = request.headers.get("mcp-protocol-version")
         if version and version not in VERSIONS:
@@ -83,6 +101,16 @@ def register_mcp(app, control, security_policy=None):
                 output = await asyncio.to_thread(control.call, token, name, resource, arguments)
             except PermissionError:
                 raise HTTPException(401, "Unauthorized", headers=unauthorized) from None
+            except ProviderOverloaded:
+                details = {"code": "overloaded", "retryable": False,
+                           "message": "Provider capacity is temporarily full. Wait, then retry manually."}
+                result = {"content": [{"type": "text", "text": json.dumps(details)}],
+                          "structuredContent": details, "isError": True}
+            except ProviderTimedOut:
+                details = {"code": "timeout", "retryable": False,
+                           "message": "Provider action exceeded its execution deadline. Check state before retrying."}
+                result = {"content": [{"type": "text", "text": json.dumps(details)}],
+                          "structuredContent": details, "isError": True}
             except OutcomeUnknown:
                 # Use a fixed public message, never the exception or provider output.
                 details = {
@@ -101,4 +129,4 @@ def register_mcp(app, control, security_policy=None):
                 result = {"content": [{"type": "text", "text": json.dumps(output, ensure_ascii=False)}]}
         else:
             return _error(-32601, "Method not found", ident)
-        return JSONResponse({"jsonrpc": "2.0", "id": ident, "result": result})
+        return _json_response({"jsonrpc": "2.0", "id": ident, "result": result})

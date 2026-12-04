@@ -223,7 +223,7 @@ class RealUvicornIngressTests(unittest.TestCase):
             env = {key: value for key, value in os.environ.items()
                    if not key.startswith(("CB_", "FORWARDED_", "UVICORN_"))}
             env.update(CB_DATA_DIR=str(cls.root / "data"),
-                       CB_ADMIN_TOKEN="http-ingress-fake-admin",
+                       CB_ADMIN_TOKEN="http-ingress-fake-admin-token-0123456789",
                        CB_BIND=f"127.0.0.1:{cls.backend_port}",
                        CB_ALLOWED_ORIGINS=json.dumps([f"http://127.0.0.1:{cls.proxy_port}"]),
                        CB_BODY_READ_TIMEOUT="0.35", FORWARDED_ALLOW_IPS="*",
@@ -288,7 +288,7 @@ class RealUvicornIngressTests(unittest.TestCase):
                           timeout=3, trust_env=False) as client:
             login = client.post("/login", headers={
                 "X-Forwarded-Proto": "https", "X-Forwarded-For": "198.51.100.1"},
-                data={"token": "http-ingress-fake-admin"})
+                data={"token": "http-ingress-fake-admin-token-0123456789"})
             self.assertEqual(login.status_code, 303, login.text)
             self.assertNotIn("Secure", login.headers["set-cookie"])
             for index in range(7):

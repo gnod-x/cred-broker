@@ -18,7 +18,9 @@ import paramiko
 
 
 class SSHError(RuntimeError):
-    pass
+    def __init__(self, message: str, code: str = "connection_failed"):
+        super().__init__(message)
+        self.code = code
 
 
 @dataclass
@@ -65,7 +67,7 @@ def load_private_key(raw: str, passphrase: str | None = None) -> paramiko.PKey:
     只有全部失败才报错。失败信息不回显异常原文，避免密钥片段进入日志或调用方。
     """
     if not raw or not raw.strip():
-        raise SSHError("私钥内容为空")
+        raise SSHError("私钥内容为空", "invalid_private_key")
 
     key_types = (paramiko.Ed25519Key, paramiko.RSAKey, paramiko.ECDSAKey)
     last_error: Exception | None = None
@@ -73,10 +75,10 @@ def load_private_key(raw: str, passphrase: str | None = None) -> paramiko.PKey:
         try:
             return cls.from_private_key(io.StringIO(raw), password=passphrase)
         except paramiko.PasswordRequiredException as exc:
-            raise SSHError("私钥已加密但缺少 passphrase") from exc
+            raise SSHError("私钥已加密但缺少 passphrase", "encrypted_private_key") from exc
         except (paramiko.SSHException, ValueError, OSError) as exc:
             last_error = exc
-    raise SSHError("私钥无法解析，请确认格式或 passphrase") from last_error
+    raise SSHError("私钥无法解析，请确认格式或 passphrase", "invalid_private_key") from last_error
 
 
 def check_argv(cfg: HostConfig, argv: list[str]) -> str | None:

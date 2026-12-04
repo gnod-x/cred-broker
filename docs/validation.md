@@ -1,5 +1,68 @@
 # 验收记录
 
+## v0.4.0 · 企业级能力验收与本机受控升级
+
+日期：2026-12-04。在 `v0.3.1`（T00–T03）和 `v0.3.2`（SSH 私钥文件选择）基础上，完成并上线 `v0.4.0` 全部企业级能力：T04 共享 `ExecutionBudget` 绝对执行预算（含 HTTP `read1` 慢滴流与子进程组回收/重叠秘密降序脱敏）、T05 单一 `ToolSpec` 真源与 GitHub 按工具最小权限读写/PR 合并扩展、连接更新/冲突保护与 SSH 预检、T09 `scoped_schema_meta` 版本 `2` 门禁/原子迁移/游标分页/授权清理（`grants/prune`）、T10 分类 `health_status` 与 Gmail 128 项单飞 token 缓存、T11 离线受控 `rotate-key` 主密钥轮换、T12 `X-Request-Id` / `/admin/api/v1/metrics` / 白名单结构化日志及 T08 `status [--json]` 诊断命令。
+
+隔离验收在 Instabox 云测试机 `three`（Python 3.13.5、Chromium Playwright、隔离 Docker Compose）完成；全套通过且清理云端临时资源后，在 `dong-server` 独立构建 `/opt/cred-broker-releases/v0.4.0`（Python 3.12.3），完成 `v0.3.2` 回滚兼容性实测与停写 `backup-check` 门禁，并受控切换本机生产服务。生产主密钥、环境文件、既有数据、192 MiB 内存限额与回环/LAN/Tailscale 三入口保持不变。
+
+| 验证阶段 | 结果 | 范围、精确证据与限制 |
+|---|---|---|
+| 远端 `three` 全量 15 套 Python 回归（Python 3.13.5） | 全部通过 | `test_core.py`（全过）、`test_control.py`（17）、`test_providers.py`（22）、`test_google.py`（8）、`test_app.py`（14）、`test_admin_auth.py`（2）、`test_doctor.py`（7）、`test_backup_check.py`（8）、`test_ssh_transport.py`（1）、`test_mcp_sdk.py`（1，官方 MCP SDK 2.3.0）、`test_startup.py`（13）、`test_http_security.py`（15）、`test_release_regressions.py`（6）、`test_release_notes.py`（7）、`test_enterprise.py`（9，覆盖 T05/T09/T10/T11/T12/`status`） |
+| 远端 `three` Chromium Playwright 浏览器验收 | 通过 | 针对独立回环 `tests.browser_fixture:app`（`127.0.0.1:18765`）完整跑通 `tests/test_browser.py`（修复 SSH 表单定位器 `exact=True`、`File.prototype.text` 恢复表达式及预期 422 拦截日志隔离），覆盖登录、诊断、四页导航、CSV 导出、SSH 私钥文件异步读取/越界/清空、GitHub 写与合并风险提示、授权签发/重签发/撤销/超时恢复、删除连接影响提示、XSS 防护及 375/768/1024/1440px 响应式布局；产出 11 张截图，零控制台/页面错误 |
+| 远端 `three` 隔离 Docker Compose 容器验收 | 通过 | 本地构建候选镜像 `ghcr.io/gnod-x/cred-broker:0.4.0`（image ID `sha256:7bacc2b691b225f8cc6f5a28b2f10ca43c2f64b363ed33dd02fd23001222db31`），独立项目 `cred-broker-test-v040-20261204`（`127.0.0.1:18771`）跑通 `tests/test_container.py`（UID10001、只读根、CapDrop ALL、256MiB、doctor、SQLite 备份+恢复 HTTP 调用/撤销、重启持久性）；容器内 `status --json`、`/healthz`（含 `X-Request-Id`）、认证 `/admin/api/v1/ready`（`version=0.4.0`、`schema_version=2`、`key_pairing=verified`）与 `/admin/api/v1/metrics` 均通过；验收后临时目录、容器、卷与本地镜像已核验清零 |
+| 本机 `/opt/cred-broker-releases/v0.4.0` 预检与回滚兼容（Python 3.12.3） | 通过 | 源指纹 `cbb74a10312fe78d82515c2428ffa886759b6cfc1cdcf07704272cac9c5cea64`，`bin/instabox` SHA-256 与 `v0.3.2` 一致（`a2a699ee...`），`pip check` 通过；生产 venv 跑通全部 10 套非 `httpx/mcp` Python 套件；实测回滚目录 `/opt/cred-broker-releases/v0.3.2` 可对 `v0.4.0` schema v2 合成库通过 `backup-check` 并解密 legacy/scoped 记录且报告 `migrations=current` |
+| 停写备份与本机生产切换 | 通过 | 停写导出独立 `DELETE` 模式备份至 root 私有 `/var/backups/cred-broker/pre-v0.4.0-20261204/broker.db`（SHA-256 `272a6f59...`），`v0.4.0 backup-check` 通过（空密文库，`key_pairing=unproven`）；切换 drop-in 至 `v0.4.0` 后 `cred-broker.service` `active (running)`、`NRestarts=0`、`MemoryCurrent≈45.8 MiB`（限额 192 MiB），`cred-broker-tailnet.socket/.service` 均 `active (running)`；原表行数完整保留，`scoped_schema_meta` 升级为 `version=2`；`master.key` 与 `cred-broker.env` SHA-256 未变 |
+| 本机三入口实时验收与面板健康 | 通过 | `broker` 身份 `doctor`（9/9 PASS）与 `status --json`（`version=0.4.0`、`schema_version=2`）通过；回环（`127.0.0.1:8765`）、LAN（`192.168.101.240:8765`）、Tailscale（`100.127.124.36:8765`）三入口 `/healthz` 200 含 `X-Request-Id`、`console.js` SHA-256 一致（`236b0c71...`）、未认证 API/MCP=401、认证 `ready`/`metrics`=200、登录→`/admin`（CSP+nosniff）→注销→旧会话重放 401、legacy=404、恶意 `Host`=400、恶意 `Origin`=403 全部通过；`nexus-panel` 容器 `healthy` 且 `/api/health` 200 |
+| 未覆盖边界 | 明确留界 | 本轮未启用生产 LAN HTTPS（沿用既有 HTTP 入口，见 [ADR 0001](adr/0001-lan-https.md)）；未连接用户真实 Gmail/GitHub/SSH/Instabox 上游账号；未自动执行 `git commit/push`、Git tag 或 GHCR 公开镜像推送 |
+
+## GitHub 权限扩展 · 工作区未发布
+
+日期：2026-12-02。按用户确认的组合范围，工作区新增 GitHub 文件创建/更新、Issue 创建/评论/关闭、PR 评论/关闭/合并工具。每次调用按授权工具、仓库范围申请对应 installation token 权限；文件上限 40 KiB，不能删除文件或写 `.github/`，更新要求 SHA，PR 合并方法仅允许 merge/squash/rebase。工具在授权页逐项勾选。尚未构建候选镜像、隔离验收、发布或部署；现役仍为本机 v0.3.2。GitHub App 后台需要管理员为 Contents、Issues、Pull requests 配置 Read and write，并在安装中选择目标仓库；不能绕过上游设置。
+
+| 验证 | 结果 | 范围和限制 |
+|---|---|---|
+| Provider、控制与管理 API | 通过 | 最终代码重跑 `test_providers.py`（18 项）、`test_control.py`（13 项）、`test_app.py`（12 项）；含每个写工具的 HTTP 方法、最小 installation token 权限、输入限制、授权清单和 grant 范围 |
+| 关联回归 | 通过 | `test_core.py`、`test_release_regressions.py`、`test_http_security.py`、`test_google.py`、`test_ssh_transport.py`、`test_startup.py`、`test_admin_auth.py`、`test_doctor.py`、`test_backup_check.py`、`test_release_notes.py` 已通过；均使用本地 fixture |
+| Python 编译与 diff | 通过 | 最终 UI fixture 与源码编译检查、`git diff --check` 通过 |
+| 浏览器验收 | 未运行 | fixture 已加入工具清单与 PR 合并风险提示检查；本机无 Playwright/Chromium，未声称真实浏览器流程通过 |
+| MCP 官方 SDK | 未运行 | 当前测试解释器没有 `mcp` 包；控制层 JSON-RPC 回归已通过 |
+| 隔离 Compose / 云端验收 | 未完成 | 需先选定 Instabox 验收机器并完成独立验收；生产保持 v0.3.2 |
+
+未连接真实 GitHub、未读取生产连接或凭证。当前不开放仓库创建/删除、仓库设置、Actions、workflow 配置、Issue/PR 删除、PR 审批或任意 git push；GitHub 分支保护和规则集仍由上游仓库决定。
+
+## 工作区授权服务优化 · 未发布
+
+日期：2026-12-02。源码工作区已增加连接更新/密钥轮换及范围冲突保护、SSH 私钥预检、provider 并发槽和结果预算、子进程组清理、管理台授权影响提示。现役仍为本机 `/opt/cred-broker-releases/v0.3.2`，回滚为 v0.3.1；本节只记录源码验证，不表示已构建、隔离验收、发布或部署。
+
+| 验证 | 结果 | 范围和限制 |
+|---|---|---|
+| 核心与控制 | 通过 | `test_core.py`、`test_control.py`（13 项），含授权范围冲突、凭证轮换事务、两个 provider 槽、超长 MCP ID 响应预算和连接测试/更新串行化 |
+| Provider 与 SSH 回环 | 通过 | `test_providers.py`（16 项）、`test_ssh_transport.py`；含有效/错误/带口令私钥预检、超限结果及子进程组清理 |
+| 管理 API 与 HTTP 边界 | 通过 | `test_app.py`（11 项）、`test_http_security.py`（15 项）、`test_release_regressions.py`（6 项） |
+| 既有 Google 与启动运维回归 | 通过 | `test_google.py`（8 项）、`test_startup.py`（12 项）、`test_admin_auth.py`（2 项）、`test_doctor.py`（6 项）、`test_backup_check.py`（7 项） |
+| Python 编译与 diff | 通过 | `compileall` 和 `git diff --check` |
+| MCP 官方 SDK | 未运行 | 当前测试解释器没有 `mcp` 包；控制层的 MCP JSON-RPC 回归已通过，仍需补官方 SDK 测试 |
+| 浏览器 fixture / JavaScript | 未运行 | 环境没有 Playwright、Chromium 或 Node.js；不得据此声称真实浏览器流程通过 |
+| 隔离 Compose 与云端发布门禁 | 未完成 | 没有执行候选镜像构建、隔离云端验收、发布流水线或摘要复验；因此不创建新发行版、不切换本机生产 |
+
+测试使用合成凭证、临时数据库和 SSH 回环 fixture。运行时依赖从现有本机 Python 环境读取；未读取或改写生产数据、主密钥、环境文件，也未连接真实 provider。整个 provider 动作总 deadline、生产 HTTPS 和真实上游联调仍未解决。
+
+## v0.3.2 · 本机 SSH 私钥文件选择补丁
+
+日期：2026-12-02。以 v0.3.1 本机发行目录为基线，候选目录为 `/opt/cred-broker-releases/v0.3.2`，只替换管理台 `console.js`、相关浏览器 fixture、版本号和说明文字。浏览器端文件读取上限为 32 KiB，文件内容进入原有 `secret.private_key` JSON 字段；服务端接口、校验、加密存储和 SSH 固定主机密钥边界未改变。
+
+| 验证 | 结果 | 范围和限制 |
+|---|---|---|
+| 候选差异 | 通过 | 相对 v0.3.1 仅有预期的四个源文件变化；候选源指纹记录在本轮临时验收目录 |
+| 核心/控制/provider | 通过 | `test_core.py`、`test_control.py`、`test_providers.py`、`test_ssh_transport.py`，均使用合成凭证与回环测试 |
+| 启动/认证/备份预检 | 通过 | `test_admin_auth.py`、`test_doctor.py`、`test_backup_check.py`、`test_startup.py`；生产 venv 未安装 `httpx`，依赖它的应用层 HTTP 脚本未运行 |
+| 本机切换 | 通过 | systemd 已切到 v0.3.2，重启后进程 active、NRestarts=0；回环/LAN/Tailscale 三入口 health=200，静态脚本 SHA-256 与候选一致 |
+| 认证与会话 | 通过 | 未认证管理 API=401，认证 ready=200，登录/注销成功，注销后旧会话=401；ready 显示 storage/key ready、migrations current、version 0.3.2 |
+| 浏览器 fixture | 未运行 | 当前环境没有 Playwright/Chromium；源码已加入文件选择、请求载荷和无额外文件字段断言，需在隔离 fixture 中补跑 |
+
+生产数据库、主密钥、环境文件、LAN/Tailscale socket-proxyd 和 broker 运行身份未改变；未执行真实 SSH 上游连接。
+
 
 ## v0.3.1 · 第一批 T00–T03 发布与部署验收
 

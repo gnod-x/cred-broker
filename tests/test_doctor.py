@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from cred_broker.config import load_config
 from cred_broker.doctor import run
 from cred_broker.store import MasterKey, Store
 
@@ -64,6 +65,25 @@ class DoctorTest(unittest.TestCase):
                 self.assertEqual(code, 1, output)
                 self.assertNotIn("private-secret-path", output)
                 self.assertNotIn("synthetic-client-secret", output)
+
+    def test_runtime_config_rejects_weak_admin_tokens(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            base = {
+                "CB_DATA_DIR": str(root),
+                "CB_ADMIN_TOKEN": "a" * 32,
+            }
+            with patch.dict(os.environ, base, clear=True):
+                with self.assertRaisesRegex(RuntimeError, "CB_ADMIN_TOKEN"):
+                    load_config()
+            for token in ("short", "a" * 31, "a" * 32 + "!", "a" * 32):
+                with patch.dict(os.environ, {**base, "CB_ADMIN_TOKEN": token}, clear=True):
+                    with self.assertRaisesRegex(RuntimeError, "CB_ADMIN_TOKEN"):
+                        load_config()
+
+            valid = "Ab3_-" + "xY7_" * 8
+            with patch.dict(os.environ, {**base, "CB_ADMIN_TOKEN": valid}, clear=True):
+                self.assertEqual(load_config().admin_token, valid)
 
     def test_wal_database_never_creates_or_modifies_sidecars(self):
         with tempfile.TemporaryDirectory() as temp:

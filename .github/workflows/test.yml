@@ -48,12 +48,13 @@ jobs:
           python -IB tests/test_startup.py
           python -IB tests/test_http_security.py
           python -IB tests/test_release_regressions.py
+          python -IB tests/test_enterprise.py
       - run: python -m playwright install --with-deps chromium
       - name: Browser acceptance with isolated fixtures
         env:
           CB_TEST_FIXTURE: '1'
-          CB_TEST_ADMIN_TOKEN: ci-fixture-only-not-a-real-key
-          CB_ADMIN_TOKEN: ci-fixture-only-not-a-real-key
+          CB_TEST_ADMIN_TOKEN: ci-fixture-only-not-a-real-key-0123456789
+          CB_ADMIN_TOKEN: ci-fixture-only-not-a-real-key-0123456789
           CB_DATA_DIR: /tmp/cb-browser-fixture
         run: |
           python -m uvicorn tests.browser_fixture:app --host 127.0.0.1 --port 18765 > /tmp/cb-fixture.log 2>&1 &

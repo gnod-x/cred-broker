@@ -3,9 +3,14 @@ import asyncio
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -19,16 +24,172 @@ from cred_broker.store import MasterKey
 ADMIN = "test-admin-not-a-real-secret"
 
 
-def config(root, public_origin=""):
+def config(root, public_origin="", admin_password=""):
     root = Path(root)
     return Config(root, root / "db", root / "key", "127.0.0.1:8765", root / "web.token",
-                  ADMIN, "", "{}", "cb_session", 10, 65536, None, public_origin=public_origin)
+                  ADMIN, "", "{}", "cb_session", 10, 65536, None,
+                  public_origin=public_origin, admin_password=admin_password)
 
 
 class ManagementTest(unittest.TestCase):
+    def test_async_connection_update_does_not_block_health_checks(self):
+        with tempfile.TemporaryDirectory() as root:
+            started = threading.Event()
+            release = threading.Event()
+
+            def blocked_update(*args, **kwargs):
+                started.set()
+                self.assertTrue(release.wait(2))
+                return {"id": kwargs.get("ident", "fixture")}
+
+            async def exercise():
+                app = create_app(config(root))
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost",
+                                             headers={"X-Admin-Token": ADMIN}) as client:
+                    with patch("cred_broker.control.Control.update_connection", side_effect=blocked_update):
+                        update = asyncio.create_task(client.patch(
+                            "/admin/api/v1/connections/fixture", json={"label": "updated"}))
+                        self.assertTrue(await asyncio.to_thread(started.wait, 1))
+                        started_at = time.monotonic()
+                        health = await asyncio.wait_for(client.get("/healthz"), 0.5)
+                        self.assertLess(time.monotonic() - started_at, 0.5)
+                        self.assertEqual(health.status_code, 200)
+                        release.set()
+                        response = await update
+                    self.assertEqual(response.status_code, 200)
+
+            asyncio.run(exercise())
+
+    def test_github_schema_lists_separately_grantable_write_tools(self):
+        with tempfile.TemporaryDirectory() as root:
+            app = create_app(config(root))
+            asyncio.run(self.github_schema_flow(app))
+
+    async def github_schema_flow(self, app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost",
+                                     headers={"X-Admin-Token": ADMIN}) as client:
+            response = await client.get("/admin/api/v1/providers/github/schema")
+            self.assertEqual(response.status_code, 200)
+            schema = response.json()["schema"]
+            tools = {item["name"] for item in schema["tools"]}
+            self.assertTrue({"github_contents", "github_write_file", "github_create_issue", "github_comment_issue",
+                             "github_close_issue", "github_comment_pr", "github_close_pr", "github_merge_pr"} <= tools)
+            self.assertNotIn("github_delete_file", tools)
+            self.assertNotIn("github_manage_repository", tools)
+            self.assertNotIn("github_manage_actions", tools)
+            merge = next(item for item in schema["tools"] if item["name"] == "github_merge_pr")
+            self.assertEqual(merge["inputSchema"]["properties"]["merge_method"]["enum"],
+                             ["merge", "squash", "rebase"])
+
+            private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+                serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL,
+                serialization.NoEncryption()).decode()
+            created = await client.post("/admin/api/v1/connections", json={
+                "provider": "github", "label": "GitHub fixture",
+                "settings": {"app_id": 11, "installation_id": 22, "repositories": ["example/repo"]},
+                "secret": {"private_key": private_key}})
+            self.assertEqual(created.status_code, 201)
+            ident = created.json()["connection"]["id"]
+            grant = await client.post("/admin/api/v1/grants", json={
+                "client": "github-fixture-ai", "connection_id": ident,
+                "resources": ["example/repo"], "tools": ["github_contents", "github_merge_pr"],
+                "ttl_seconds": 300})
+            self.assertEqual(grant.status_code, 201)
+            self.assertEqual(grant.json()["grant"]["tools"], ["github_contents", "github_merge_pr"])
+            self.assertNotIn(private_key, created.text)
+
     def test_browser_sessions_and_login_throttling(self):
         with tempfile.TemporaryDirectory() as root:
             asyncio.run(self.session_flow(create_app(config(root))))
+
+    def test_browser_password_is_separate_from_api_token(self):
+        password = "correct horse battery staple"
+        with tempfile.TemporaryDirectory() as root:
+            app = create_app(config(root, admin_password=password))
+            asyncio.run(self.password_flow(app, password))
+
+    def test_ssh_connection_preflight_rotation_and_scope_guard_api(self):
+        key = ed25519.Ed25519PrivateKey.generate()
+        private_key = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH,
+                                        serialization.NoEncryption()).decode()
+        encrypted_key = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH,
+                                          serialization.BestAvailableEncryption(b"synthetic-test-passphrase")).decode()
+        with tempfile.TemporaryDirectory() as root:
+            asyncio.run(self.ssh_update_flow(create_app(config(root)), private_key, encrypted_key))
+
+    async def ssh_update_flow(self, app, private_key, encrypted_key):
+        settings = {"host": "ssh.example.test", "port": 22, "user": "reader",
+                    "host_key": "ssh-ed25519 ZmFrZQ==", "services": ["fixture.service"]}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost",
+                                     headers={"X-Admin-Token": ADMIN}) as client:
+            bad = await client.post("/admin/api/v1/connections", json={
+                "provider": "ssh", "label": "SSH fixture", "settings": settings,
+                "secret": {"private_key": "not a private key"}})
+            self.assertEqual(bad.status_code, 400)
+            self.assertEqual(bad.json()["detail"]["code"], "invalid_private_key")
+            self.assertNotIn("not a private key", bad.text)
+
+            created = await client.post("/admin/api/v1/connections", json={
+                "provider": "ssh", "label": "SSH fixture", "settings": settings,
+                "secret": {"private_key": private_key}})
+            self.assertEqual(created.status_code, 201)
+            ident = created.json()["connection"]["id"]
+            self.assertNotIn("private_key", created.text)
+
+            encrypted = await client.patch(f"/admin/api/v1/connections/{ident}", json={
+                "secret": {"private_key": encrypted_key}})
+            self.assertEqual(encrypted.status_code, 400)
+            self.assertEqual(encrypted.json()["detail"]["code"], "encrypted_private_key")
+            self.assertNotIn("passphrase", encrypted.text)
+
+            grant = await client.post("/admin/api/v1/grants", json={
+                "client": "ssh-fixture-ai", "connection_id": ident,
+                "resources": ["ssh.example.test:22"], "tools": ["ssh_status"], "ttl_seconds": 300})
+            self.assertEqual(grant.status_code, 201)
+            grant_id = grant.json()["grant"]["id"]
+
+            renamed = await client.patch(f"/admin/api/v1/connections/{ident}", json={"label": "SSH renamed"})
+            self.assertEqual(renamed.status_code, 200)
+            self.assertEqual(renamed.json()["connection"]["label"], "SSH renamed")
+            self.assertNotIn("private_key", renamed.text)
+
+            unchanged = await client.patch(f"/admin/api/v1/connections/{ident}", json={"label": "SSH renamed"})
+            self.assertEqual(unchanged.status_code, 200)
+            self.assertEqual(unchanged.json()["connection"]["label"], "SSH renamed")
+
+            rotated = await client.patch(f"/admin/api/v1/connections/{ident}", json={
+                "secret": {"private_key": private_key}})
+            self.assertEqual(rotated.status_code, 200)
+            self.assertNotIn("private_key", rotated.text)
+
+            blocked = await client.patch(f"/admin/api/v1/connections/{ident}", json={
+                "settings": {**settings, "host": "other.example.test"}})
+            self.assertEqual(blocked.status_code, 409)
+            self.assertEqual(blocked.json()["detail"]["code"], "active_grants")
+
+            typo = await client.patch(f"/admin/api/v1/connections/{ident}", json={
+                "label": "Should not apply", "secrect": {"private_key": "ignored"}})
+            self.assertEqual(typo.status_code, 400)
+            listed = await client.get("/admin/api/v1/connections")
+            row = next(item for item in listed.json()["connections"] if item["id"] == ident)
+            self.assertEqual(row["label"], "SSH renamed")
+            self.assertNotIn("private_key", listed.text)
+            grants = await client.get("/admin/api/v1/grants")
+            retained = next(item for item in grants.json()["grants"] if item["id"] == grant_id)
+            self.assertIsNone(retained["revoked_at"])
+
+    async def password_flow(self, app, password):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+            logged = await client.post("/login", data={"token": password})
+            self.assertEqual(logged.status_code, 303)
+            self.assertNotIn(password, logged.headers["set-cookie"])
+            self.assertEqual((await client.get("/admin/api/v1/ready")).status_code, 200)
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+            self.assertEqual((await client.get("/admin/api/v1/ready",
+                                               headers={"X-Admin-Token": password})).status_code, 401)
+            self.assertEqual((await client.get("/admin/api/v1/ready",
+                                               headers={"X-Admin-Token": ADMIN})).status_code, 200)
 
     async def session_flow(self, app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
@@ -300,6 +461,25 @@ class T03ManagementOutcomeTests(unittest.TestCase):
                     self.assertNotIn('"token"', response.text)
                     self.assertEqual((await client.get("/admin/api/v1/grants")).json(), {"grants": []})
                     self.assertEqual((await client.get("/admin/api/v1/audit")).json(), before_audit)
+            asyncio.run(request())
+
+    def test_ready_reports_schema_version_and_test_connection_timeout_returns_fixed_code(self):
+        from cred_broker.control import Control, ProviderTimedOut
+        from cred_broker.schema import SCOPED_SCHEMA_VERSION
+        with tempfile.TemporaryDirectory() as root:
+            app = create_app(config(root))
+            async def request():
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost",
+                                             headers={"X-Admin-Token": ADMIN}) as client:
+                    ready = (await client.get("/admin/api/v1/ready")).json()
+                    self.assertEqual(ready["migrations"], "current")
+                    self.assertEqual(ready["schema_version"], SCOPED_SCHEMA_VERSION)
+                    with patch.object(Control, "test_connection", side_effect=ProviderTimedOut()) as execute:
+                        response = await client.post("/admin/api/v1/connections/fixture/test")
+                    execute.assert_called_once_with("fixture")
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.json()["ok"], False)
+                    self.assertEqual(response.json()["code"], "timeout")
             asyncio.run(request())
 
 if __name__ == "__main__":

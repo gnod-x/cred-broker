@@ -1,10 +1,12 @@
 """Exercise the scoped MCP transport with a local fake provider."""
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import json
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -47,7 +49,7 @@ def post(app, headers, payload):
             raise AssertionError("ASGI request exceeded five seconds")
         await task
         response_body = b"".join(event.get("body", b"") for event in events)
-        return events[0]["status"], json.loads(response_body) if response_body else None
+        return events[0]["status"], json.loads(response_body) if response_body else None, len(response_body)
     return asyncio.run(request())
 
 
@@ -192,6 +194,33 @@ class ScopedMcpTest(unittest.TestCase):
             redacted = check("one")[1]["result"]
             self.assertNotIn("synthetic-fake-secret", str(redacted))
             self.assertNotIn("opaque", str(redacted))
+            before_overload = provider.call.call_count
+            self.assertTrue(control._provider_slots.acquire(blocking=False))
+            self.assertTrue(control._provider_slots.acquire(blocking=False))
+            try:
+                _, overloaded, _ = check("one")
+                self.assertTrue(overloaded["result"]["isError"])
+                self.assertEqual(overloaded["result"]["structuredContent"]["code"], "overloaded")
+                self.assertEqual(provider.call.call_count, before_overload)
+            finally:
+                control._provider_slots.release()
+                control._provider_slots.release()
+            provider.call.return_value = {"body": "😀" * 20000}
+            status, bounded, response_size = check("one")
+            self.assertEqual(status, 200)
+            self.assertLessEqual(response_size, 65536)
+            self.assertEqual(bounded["error"]["message"], "Tool response exceeded the limit")
+            provider.call.return_value = {"body": "😀" * 3000}
+            long_id = "x" * 64000
+            long_id_status, long_id_response, long_id_size = post(
+                app, {"Authorization": f"Bearer {token}"},
+                {"jsonrpc": "2.0", "id": long_id, "method": "tools/call",
+                 "params": {"name": "diagnostic", "arguments": {"resource": "one"}}})
+            self.assertEqual(long_id_status, 200)
+            self.assertLessEqual(long_id_size, 65536)
+            self.assertIsNone(long_id_response["id"])
+            self.assertEqual(long_id_response["error"]["message"], "Tool response exceeded the limit")
+            provider.call.return_value = {"ok": True}
             # A separate connection cannot expand the token's resource scope.
             other = control.create_connection("fake", "Other", {}, {})
             self.assertNotEqual(other["id"], connection["id"])
@@ -220,6 +249,115 @@ class ScopedMcpTest(unittest.TestCase):
             self.assertNotIn("synthetic-fake-secret", str(control.audit()))
             self.assertTrue(all(set(row) == {"ts", "client", "action", "connection_id", "resource", "outcome"}
                                 for row in admin_events))
+
+    def test_connection_secret_rotation_is_atomic_and_scope_changes_require_revoke(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(control_module, "providers") as provider:
+            path = Path(root)
+            control = control_module.Control(Store(MasterKey(path / "key"), path / "db"))
+            provider.validate_connection.side_effect = lambda _provider, settings, secret: (dict(settings), dict(secret))
+            provider.resource_list.return_value = [{"id": "one", "label": "One"}]
+            provider.tool_specs.return_value = [{"name": "diagnostic", "inputSchema": {"type": "object"}}]
+            connection = control.create_connection("fake", "Fixture", {}, {"key": "old-secret"})
+            grant, token = control.create_grant("test", connection["id"], ["one"], ["diagnostic"], 300)
+
+            rotated = control.update_connection(connection["id"], secret={"key": "new-secret"})
+            self.assertEqual(rotated["id"], connection["id"])
+            self.assertNotIn("secret", rotated)
+            self.assertEqual(control.resolve(token)["id"], grant["id"])
+            no_op = control.update_connection(connection["id"], label="Fixture")
+            self.assertEqual(no_op["label"], "Fixture")
+            with control.db() as db:
+                stored = db.execute("SELECT * FROM scoped_connections WHERE id=?", (connection["id"],)).fetchone()
+                self.assertEqual(control._private(stored)["secret"], {"key": "new-secret"})
+
+            with self.assertRaises(control_module.ConnectionUpdateConflict):
+                control.update_connection(connection["id"], settings={"scope": "changed"})
+            with control.db() as db:
+                stored = db.execute("SELECT * FROM scoped_connections WHERE id=?", (connection["id"],)).fetchone()
+                self.assertEqual(control._private(stored)["settings"], {})
+
+            with patch.object(control, "_write_audit", side_effect=RuntimeError("audit failure")):
+                with self.assertRaisesRegex(RuntimeError, "audit failure"):
+                    control.update_connection(connection["id"], secret={"key": "failed-secret"})
+            with control.db() as db:
+                stored = db.execute("SELECT * FROM scoped_connections WHERE id=?", (connection["id"],)).fetchone()
+                self.assertEqual(control._private(stored)["secret"], {"key": "new-secret"})
+
+            control.revoke(grant["id"])
+            changed = control.update_connection(connection["id"], settings={"scope": "changed"})
+            self.assertEqual(changed["settings"], {"scope": "changed"})
+
+    def test_provider_call_slots_reject_excess_work_without_starting_it(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(control_module, "providers") as provider:
+            path = Path(root)
+            control = control_module.Control(Store(MasterKey(path / "key"), path / "db"))
+            provider.validate_connection.side_effect = lambda _provider, settings, secret: (dict(settings), dict(secret))
+            provider.resource_list.return_value = [{"id": "one", "label": "One"}]
+            provider.tool_specs.return_value = [{"name": "diagnostic", "inputSchema": {"type": "object"}}]
+            connection = control.create_connection("fake", "Fixture", {}, {"key": "fixture"})
+            _, token = control.create_grant("test", connection["id"], ["one"], ["diagnostic"], 300)
+            started = [threading.Event(), threading.Event()]
+            release = threading.Event()
+            call_index = 0
+            call_lock = threading.Lock()
+
+            def blocking_call(*_args):
+                nonlocal call_index
+                with call_lock:
+                    index = call_index
+                    call_index += 1
+                started[index].set()
+                if not release.wait(3):
+                    raise RuntimeError("fixture timeout")
+                return {"ok": True}
+
+            provider.call.side_effect = blocking_call
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [pool.submit(control.call, token, "diagnostic", "one", {}) for _ in range(2)]
+                try:
+                    self.assertTrue(all(event.wait(2) for event in started))
+                    with self.assertRaises(control_module.ProviderOverloaded):
+                        control.call(token, "diagnostic", "one", {})
+                    self.assertEqual(call_index, 2)
+                finally:
+                    release.set()
+                self.assertEqual([future.result(timeout=3) for future in futures], [{"ok": True}, {"ok": True}])
+
+    def test_connection_test_cannot_write_health_for_rotated_credentials(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(control_module, "providers") as provider:
+            path = Path(root)
+            control = control_module.Control(Store(MasterKey(path / "key"), path / "db"))
+            provider.validate_connection.side_effect = lambda _provider, settings, secret: (dict(settings), dict(secret))
+            provider.resource_list.return_value = [{"id": "one", "label": "One"}]
+            provider.tool_specs.return_value = [{"name": "diagnostic", "inputSchema": {"type": "object"}}]
+            connection = control.create_connection("fake", "Fixture", {}, {"key": "old-secret"})
+            started = threading.Event()
+            release = threading.Event()
+
+            def blocking_test(*_args):
+                started.set()
+                if not release.wait(3):
+                    raise RuntimeError("fixture timeout")
+                return {"ok": True}
+
+            provider.test_connection.side_effect = blocking_test
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                test_future = pool.submit(control.test_connection, connection["id"])
+                self.assertTrue(started.wait(2))
+                update_started = threading.Event()
+
+                def update():
+                    update_started.set()
+                    return control.update_connection(
+                        connection["id"], None, None, {"key": "new-secret"})
+
+                update_future = pool.submit(update)
+                self.assertTrue(update_started.wait(2))
+                self.assertFalse(update_future.done(), "Credential updates must wait for the in-flight connection test")
+                release.set()
+                self.assertEqual(test_future.result(timeout=3), {"ok": True})
+                update_future.result(timeout=3)
+            self.assertEqual(control.connection(connection["id"])["health"], {"checked_at": None, "ok": None})
 
 
 class T03TransactionTests(unittest.TestCase):
@@ -354,7 +492,8 @@ class T03TransactionTests(unittest.TestCase):
     def test_long_provider_resources_round_trip_without_expanding_membership(self):
         settings = {"host": "a" * 256, "port": 65535, "user": "reader",
                     "host_key": "ssh-ed25519 ZmFrZQ==", "services": ["fixture.service"]}
-        connection = self.control.create_connection("ssh", "Long host", settings, {"private_key": "fixture"})
+        with patch("cred_broker.control.providers.ssh_exec.load_private_key"):
+            connection = self.control.create_connection("ssh", "Long host", settings, {"private_key": "fixture"})
         resource = connection["resources"][0]["id"]
         self.assertEqual(len(resource), 262)
         grant, token = self.control.create_grant("long-fixture", connection["id"], [resource], ["ssh_status"], 120)
@@ -367,6 +506,164 @@ class T03TransactionTests(unittest.TestCase):
             self.control.create_grant("invalid-fixture", connection["id"], [resource + "x"], ["ssh_status"], 120)
         with self.assertRaises(ValueError):
             self.control.create_grant("invalid-fixture", connection["id"], [resource], ["ssh_logs-extra"], 120)
+
+    def test_provider_timeout_records_audit_releases_slot_and_mcp_does_not_retry(self):
+        from cred_broker.execution import ExecutionTimeout
+
+        with patch.object(control_module.providers, "call", side_effect=ExecutionTimeout("slow")) as execute:
+            with self.assertRaises(control_module.ProviderTimedOut):
+                self.control.call(self.token, "instabox_describe", "fixture-machine", {})
+            execute.assert_called_once()
+        latest = self.control.audit()[0]
+        self.assertEqual(latest["action"], "instabox_describe")
+        self.assertEqual(latest["outcome"], "timeout")
+
+        # Slot must be released immediately after timeout.
+        with patch.object(control_module.providers, "call", return_value={"ok": True}):
+            self.assertEqual(self.control.call(self.token, "instabox_describe", "fixture-machine", {}), {"ok": True})
+
+        # MCP reports timeout with isError=True, retryable=False and invokes provider only once.
+        app = FastAPI()
+        register_mcp(app, self.control)
+        with patch.object(control_module.providers, "call", side_effect=ExecutionTimeout("slow")) as execute:
+            status, payload, _ = post(
+                app,
+                {"Authorization": f"Bearer {self.token}"},
+                {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                 "params": {"name": "instabox_describe", "arguments": {"resource": "fixture-machine"}}},
+            )
+            execute.assert_called_once()
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["result"]["isError"])
+        self.assertEqual(payload["result"]["structuredContent"]["code"], "timeout")
+        self.assertFalse(payload["result"]["structuredContent"]["retryable"])
+
+        # test_connection timeout marks health_ok=False, records timeout audit, and rolls back on audit failure.
+        with patch.object(control_module.providers, "test_connection", return_value={"ok": True}):
+            self.control.test_connection(self.connection["id"])
+        self.assertTrue(self.control.connection(self.connection["id"])["health"]["ok"])
+        with patch.object(control_module.providers, "test_connection", side_effect=ExecutionTimeout("slow")):
+            with self.assertRaises(control_module.ProviderTimedOut):
+                self.control.test_connection(self.connection["id"])
+        self.assertFalse(self.control.connection(self.connection["id"])["health"]["ok"])
+        self.assertEqual(self.control.audit()[0]["outcome"], "timeout")
+
+        before = self.snapshot()
+        with patch.object(control_module.providers, "test_connection", side_effect=ExecutionTimeout("slow")):
+            with patch.object(self.control, "_write_audit", side_effect=RuntimeError("audit fail")):
+                with self.assertRaises(control_module.OutcomeUnknown):
+                    self.control.test_connection(self.connection["id"])
+        self.assertEqual(self.snapshot(), before)
+
+
+class SchemaVersionMigrationTests(unittest.TestCase):
+    def test_fresh_install_idempotent_reinit_and_legacy_v03_upgrade(self):
+        from cred_broker.schema import SCOPED_SCHEMA_VERSION
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            key = MasterKey(path / "key")
+            store = Store(key, path / "db")
+            # Seed a pre-versioned v0.3 scoped schema without health columns or scoped_schema_meta.
+            nonce = b"n" * 12
+            ciphertext = key.aead().encrypt(
+                nonce,
+                json.dumps({"settings": {"machines": ["m1"]}, "secret": {"read_key": "ibk_old"}}).encode(),
+                b"conn1",
+            )
+            with closing(store._conn()) as db, db:
+                db.executescript("""
+                    CREATE TABLE scoped_connections (
+                        id TEXT PRIMARY KEY, label TEXT NOT NULL, provider TEXT NOT NULL,
+                        nonce BLOB NOT NULL, ciphertext BLOB NOT NULL, created_at INTEGER NOT NULL
+                    );
+                    CREATE TABLE scoped_grants (
+                        id TEXT PRIMARY KEY, client TEXT NOT NULL, connection_id TEXT NOT NULL,
+                        resources TEXT NOT NULL, tools TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
+                        created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER
+                    );
+                    CREATE TABLE scoped_audit (
+                        ts INTEGER NOT NULL, client TEXT NOT NULL, action TEXT NOT NULL,
+                        connection_id TEXT NOT NULL, resource TEXT, outcome TEXT NOT NULL
+                    );
+                """)
+                db.execute(
+                    "INSERT INTO scoped_connections VALUES (?,?,?,?,?,?)",
+                    ("conn1", "Old", "instabox", nonce, ciphertext, 100),
+                )
+                db.execute(
+                    "INSERT INTO scoped_grants VALUES (?,?,?,?,?,?,?,?,NULL)",
+                    ("g1", "client1", "conn1", '["m1"]', '["instabox_describe"]',
+                     control_module.Control._hash("cb_legacy_token"), 100, 2**31),
+                )
+
+            control = control_module.Control(store)
+            ready = control.ready()
+            self.assertEqual(ready["migrations"], "current")
+            self.assertEqual(ready["schema_version"], SCOPED_SCHEMA_VERSION)
+            self.assertEqual(control.connection("conn1")["label"], "Old")
+            self.assertIsNotNone(control.resolve("cb_legacy_token"))
+
+            # Repeated startup is idempotent and preserves data and schema version.
+            control_again = control_module.Control(store)
+            self.assertEqual(control_again.ready()["migrations"], "current")
+            self.assertEqual(control_again.ready()["schema_version"], SCOPED_SCHEMA_VERSION)
+            self.assertEqual(control_again.connection("conn1")["label"], "Old")
+
+    def test_future_schema_version_is_rejected_without_modifying_database(self):
+        from cred_broker.schema import UnsupportedSchemaVersionError
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            store = Store(MasterKey(path / "key"), path / "db")
+            control = control_module.Control(store)
+            with control.db() as db:
+                db.execute("UPDATE scoped_schema_meta SET version=99 WHERE id=1")
+            with closing(sqlite3.connect(path / "db")) as db:
+                db.execute("PRAGMA journal_mode=DELETE")
+            before_bytes = (path / "db").read_bytes()
+
+            ready = control.ready()
+            self.assertEqual(ready["migrations"], "unsupported")
+            self.assertEqual(ready["schema_version"], 99)
+
+            with self.assertRaises(UnsupportedSchemaVersionError):
+                control_module.Control(store)
+            self.assertEqual((path / "db").read_bytes(), before_bytes)
+
+    def test_corrupt_meta_and_mid_migration_failure_rollback(self):
+        from cred_broker.schema import StorageValidationError
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            store = Store(MasterKey(path / "key"), path / "db")
+            control = control_module.Control(store)
+            with control.db() as db:
+                db.execute("DELETE FROM scoped_schema_meta")
+            self.assertEqual(control.ready()["migrations"], "incomplete")
+            with self.assertRaises(StorageValidationError):
+                control_module.Control(store)
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            store = Store(MasterKey(path / "key"), path / "db")
+            original_conn = store._conn
+            def failing_conn():
+                db = original_conn()
+                db.set_authorizer(
+                    lambda action, first, second, database, trigger:
+                    sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_INSERT and first == "scoped_schema_meta"
+                    else sqlite3.SQLITE_OK
+                )
+                return db
+            with patch.object(store, "_conn", side_effect=failing_conn):
+                with self.assertRaises(sqlite3.DatabaseError):
+                    control_module.Control(store)
+            with closing(original_conn()) as db:
+                scoped_tables = [r[0] for r in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'scoped_%'")]
+            self.assertEqual(scoped_tables, [])
+
 
 if __name__ == "__main__":
     unittest.main()

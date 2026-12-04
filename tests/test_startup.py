@@ -206,6 +206,15 @@ class StartupTest(unittest.TestCase):
         self.assertEqual(self.cfg.master_key_path.read_bytes(), b"external-key".ljust(32, b"!"))
         self.assertFalse(self.cfg.db_path.exists())
 
+    def test_future_scoped_schema_version_fails_closed_unchanged(self):
+        self.fixture()
+        with closing(sqlite3.connect(self.cfg.db_path)) as db, db:
+            db.executescript(SCOPED_SCHEMA)
+            db.execute("CREATE TABLE scoped_schema_meta (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL, updated_at INTEGER NOT NULL)")
+            db.execute("INSERT INTO scoped_schema_meta (id, version, updated_at) VALUES (1, 99, 100)")
+        self.standalone()
+        self.assert_unchanged_failure()
+
 
 if __name__ == "__main__":
     unittest.main()

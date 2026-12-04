@@ -10,6 +10,8 @@ import sys
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from .schema import SCOPED_BASE_COLUMNS, StorageValidationError, validate_scoped_schema
+
 
 LEGACY_COLUMNS = {
     "credentials": {"name", "kind", "meta", "nonce", "ciphertext", "created_at", "updated_at"},
@@ -17,33 +19,22 @@ LEGACY_COLUMNS = {
     "api_tokens": {"id", "name", "token_hash", "grant_id", "created_at", "expires_at", "last_used", "revoked_at"},
     "audit": {"id", "ts", "actor", "grant_id", "action", "target", "outcome", "detail", "output_hash"},
 }
-SCOPED_COLUMNS = {
-    "scoped_connections": {"id", "label", "provider", "nonce", "ciphertext", "created_at"},
-    "scoped_grants": {"id", "client", "connection_id", "resources", "tools", "token_hash",
-                      "created_at", "expires_at", "revoked_at"},
-    "scoped_audit": {"ts", "client", "action", "connection_id", "resource", "outcome"},
-}
+SCOPED_COLUMNS = SCOPED_BASE_COLUMNS
 
 
 def _invalid_constant(_value):
     raise ValueError("Invalid JSON constant")
 
 
-class StorageValidationError(ValueError):
-    """A sanitized storage validation failure."""
-
-
 def validate_records(db: sqlite3.Connection, cipher: AESGCM) -> dict[str, int]:
     """Validate every encrypted record without changing schema or journal mode."""
     tables = {row[0] for row in db.execute(
         "SELECT name FROM sqlite_master WHERE type='table'")}
-    required = dict(LEGACY_COLUMNS)
-    if tables.intersection(SCOPED_COLUMNS):
-        required.update(SCOPED_COLUMNS)
-    for table, expected in required.items():
+    for table, expected in LEGACY_COLUMNS.items():
         columns = {row[1] for row in db.execute("PRAGMA table_info(" + table + ")")}
         if table not in tables or not expected <= columns:
             raise StorageValidationError("数据库业务表或必需列不完整。请使用完整备份。")
+    validate_scoped_schema(db)
     counts = {"legacy": 0, "scoped": 0}
     queries = {"legacy": "SELECT name, nonce, ciphertext FROM credentials"}
     if "scoped_connections" in tables:
